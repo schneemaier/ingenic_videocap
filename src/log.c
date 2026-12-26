@@ -85,8 +85,8 @@ static void syslog_callback(log_Event *ev) {
   int syslog_level = logc_to_syslog_level(ev->level);
   char buf[512];
 
-  vsprintf(buf, ev->fmt, ev->ap);
-  syslog (syslog_level, "%d: %s", pthread_self(), buf);
+  vsnprintf(buf, sizeof(buf), ev->fmt, ev->ap);
+  syslog(syslog_level, "%lu: %s", (unsigned long)pthread_self(), buf);
 }
 
 static void lock(void)   {
@@ -109,28 +109,20 @@ void log_set_lock(log_LockFn fn, void *udata) {
   L.udata = udata;
 }
 
-int logc_to_syslog_level(int syslog_level) {
-  switch(syslog_level) {
-    case LOG_EMERG:
-    case LOG_ALERT:
-    case LOG_CRIT:
-      return LOGC_FATAL;
-      break;
-    case LOG_ERR:
-      return LOGC_ERROR;
-      break;
-    case LOG_WARNING:
-      return LOGC_WARN;
-      break;
-    case LOG_NOTICE:
-    case LOG_INFO:
-      return LOGC_INFO;
-      break;
-    case LOG_DEBUG:
-      return LOGC_DEBUG;
-      break;
+int logc_to_syslog_level(int logc_level) {
+  switch (logc_level) {
+    case LOGC_FATAL:
+      return LOG_CRIT;
+    case LOGC_ERROR:
+      return LOG_ERR;
+    case LOGC_WARN:
+      return LOG_WARNING;
+    case LOGC_INFO:
+      return LOG_INFO;
+    case LOGC_DEBUG:
+    case LOGC_TRACE:
     default:
-      return LOGC_DEBUG;    
+      return LOG_DEBUG;
   }
 }
 
@@ -164,7 +156,9 @@ int log_add_callback(log_LogFn fn, void *udata, int level) {
 }
 
 void log_remove_callback_id(int id) {
-  L.callbacks[id] = (Callback) { NULL, NULL, 0};
+  if (id >= 0 && id < MAX_CALLBACKS) {
+    L.callbacks[id] = (Callback) { NULL, NULL, 0 };
+  }
 }
 
 int log_add_fp(FILE *fp, int level) {
@@ -199,9 +193,9 @@ void log_log(int level, const char *file, int line, const char *fmt, ...) {
   //   va_end(ev.ap);
   // }
 
-  for (int i = 0; i < MAX_CALLBACKS && L.callbacks[i].fn; i++) {
+  for (int i = 0; i < MAX_CALLBACKS; i++) {
     Callback *cb = &L.callbacks[i];
-    if (level >= cb->level) {
+    if (cb->fn && level >= cb->level) {
       init_event(&ev, cb->udata);
       va_start(ev.ap, fmt);
       cb->fn(&ev);

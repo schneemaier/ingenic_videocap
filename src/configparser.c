@@ -224,10 +224,15 @@ int populate_framesource(FrameSource *framesource, cJSON* json)
   cJSON *pic_width = cJSON_GetObjectItemCaseSensitive(json, "pic_width");
   cJSON *pic_height = cJSON_GetObjectItemCaseSensitive(json, "pic_height");
 
+  if (!cJSON_IsString(pixel_format) || !cJSON_IsString(channel_type)) {
+    log_error("pixel_format and channel_type must be strings");
+    return -1;
+  }
+
   framesource->id = id->valueint;
   framesource->group = group->valueint;
   framesource->pixel_format = pixel_format_to_int(pixel_format->valuestring);
-  strcpy(framesource->pixel_format_name, pixel_format->valuestring);
+  snprintf(framesource->pixel_format_name, sizeof(framesource->pixel_format_name), "%s", pixel_format->valuestring);
   framesource->frame_rate_numerator = frame_rate_numerator->valueint;
   framesource->frame_rate_denominator = frame_rate_denominator->valueint;
   framesource->buffer_size = buffer_size->valueint;
@@ -271,18 +276,6 @@ void print_general_settings(CameraConfig *camera_config)
 void print_framesource(FrameSource *framesource)
 {
   char buffer[1024];
-  // char type[32];
-
-  // switch (framesource->channel_type) {
-  //   case FS_PHY_CHANNEL:
-  //     strcpy(type, "FS_PHY_CHANNEL");
-  //     break;
-  //   case FS_EXT_CHANNEL:
-  //     strcpy(type, "FS_EXT_CHANNEL");
-  //     break;
-  //   default:
-  //     strcpy(type, "UNKNOWN CHANNEL TYPE");    
-  // }
 
   snprintf(buffer, sizeof(buffer), "FrameSource: \n"
                    "id: %d\n"
@@ -307,7 +300,7 @@ void print_framesource(FrameSource *framesource)
 
 int populate_encoder(EncoderSetting *encoder_setting, cJSON* json)
 {
-  int i;
+  size_t i;
   const char* attribute_names[] = {
     "channel",
     "group",
@@ -345,16 +338,20 @@ int populate_encoder(EncoderSetting *encoder_setting, cJSON* json)
   encoder_setting->group = group->valueint;
 
   cJSON *v4l2_device_path = cJSON_GetObjectItemCaseSensitive(json, "v4l2_device_path");
-  strcpy(encoder_setting->v4l2_device_path, v4l2_device_path->valuestring);
-
   cJSON *payload_type = cJSON_GetObjectItemCaseSensitive(json, "payload_type");
-  strcpy(encoder_setting->payload_type, payload_type->valuestring);
+  cJSON *mode = cJSON_GetObjectItemCaseSensitive(json, "mode");
+  if (!cJSON_IsString(v4l2_device_path) || !cJSON_IsString(payload_type) || !cJSON_IsString(mode)) {
+    log_error("v4l2_device_path, payload_type, and mode must be strings");
+    return -1;
+  }
+
+  snprintf(encoder_setting->v4l2_device_path, sizeof(encoder_setting->v4l2_device_path), "%s", v4l2_device_path->valuestring);
+  snprintf(encoder_setting->payload_type, sizeof(encoder_setting->payload_type), "%s", payload_type->valuestring);
 
   cJSON *profile = cJSON_GetObjectItemCaseSensitive(json, "profile");
   encoder_setting->profile = profile->valueint;
 
-  cJSON *mode = cJSON_GetObjectItemCaseSensitive(json, "mode");
-  strcpy(encoder_setting->mode, mode->valuestring);
+  snprintf(encoder_setting->mode, sizeof(encoder_setting->mode), "%s", mode->valuestring);
 
   cJSON *buffer_size = cJSON_GetObjectItemCaseSensitive(json, "buffer_size");
   encoder_setting->buffer_size = buffer_size->valueint;
@@ -395,8 +392,6 @@ int populate_encoder(EncoderSetting *encoder_setting, cJSON* json)
   enc_attr = &encoder_setting->chn_attr.encAttr;
   rc_attr =  &encoder_setting->chn_attr.rcAttr;
 
-
-
   if (strcmp(encoder_setting->payload_type, "PT_H264") == 0) {
     enc_attr->enType = PT_H264;
   }
@@ -408,44 +403,72 @@ int populate_encoder(EncoderSetting *encoder_setting, cJSON* json)
     return -1;
   }
 
-
   enc_attr->bufSize = encoder_setting->buffer_size;
   enc_attr->profile = encoder_setting->profile;
   enc_attr->picWidth = encoder_setting->pic_width;
   enc_attr->picHeight = encoder_setting->pic_height;
 
+  if (enc_attr->enType == PT_H264) {
+    if (strcmp(encoder_setting->mode, "ENC_RC_MODE_H264VBR") == 0) {
+      rc_attr->rcMode = ENC_RC_MODE_H264VBR;
+      cJSON *h264vbr_json = cJSON_GetObjectItemCaseSensitive(json, "h264vbr_settings");
+      if (h264vbr_json) {
+        cJSON *statistics_interval = cJSON_GetObjectItemCaseSensitive(h264vbr_json, "statistics_interval");
+        cJSON *max_bitrate = cJSON_GetObjectItemCaseSensitive(h264vbr_json, "max_bitrate");
+        cJSON *change_pos = cJSON_GetObjectItemCaseSensitive(h264vbr_json, "change_pos");
+        if (statistics_interval) {
+          rc_attr->attrH264Vbr.staticTime = statistics_interval->valueint;
+        }
+        if (max_bitrate) {
+          rc_attr->attrH264Vbr.maxBitRate = max_bitrate->valueint;
+        }
+        if (change_pos) {
+          rc_attr->attrH264Vbr.changePos = change_pos->valueint;
+        }
 
+        rc_attr->attrH264Vbr.outFrmRate.frmRateNum = encoder_setting->frame_rate_numerator;
+        rc_attr->attrH264Vbr.outFrmRate.frmRateDen = encoder_setting->frame_rate_denominator;
+        rc_attr->attrH264Vbr.maxGop = encoder_setting->max_group_of_pictures;
+        rc_attr->attrH264Vbr.maxQp = encoder_setting->max_qp;
+        rc_attr->attrH264Vbr.minQp = encoder_setting->min_qp;
+        rc_attr->attrH264Vbr.FrmQPStep = encoder_setting->frame_qp_step;
+        rc_attr->attrH264Vbr.GOPQPStep = encoder_setting->gop_qp_step;
+      }
+    }
+    else if (strcmp(encoder_setting->mode, "ENC_RC_MODE_H264CBR") == 0) {
+      rc_attr->rcMode = ENC_RC_MODE_H264CBR;
+      cJSON *h264cbr_json = cJSON_GetObjectItemCaseSensitive(json, "h264cbr_settings");
+      if (h264cbr_json) {
+        cJSON *bitrate = cJSON_GetObjectItemCaseSensitive(h264cbr_json, "bitrate");
+        cJSON *max_fps = cJSON_GetObjectItemCaseSensitive(h264cbr_json, "max_fps");
+        cJSON *min_fps = cJSON_GetObjectItemCaseSensitive(h264cbr_json, "min_fps");
+        cJSON *ibiaslvl = cJSON_GetObjectItemCaseSensitive(h264cbr_json, "ibiaslvl");
+        cJSON *adaptive_mode = cJSON_GetObjectItemCaseSensitive(h264cbr_json, "adaptive_mode");
+        cJSON *gop_relation = cJSON_GetObjectItemCaseSensitive(h264cbr_json, "gop_relation");
 
-  if (strcmp(encoder_setting->mode, "ENC_RC_MODE_H264VBR") == 0) {
-    rc_attr->rcMode = ENC_RC_MODE_H264VBR;
-  }
-  else if (strcmp(encoder_setting->mode, "MJPEG") == 0) {
-    rc_attr->rcMode = 0;
+        rc_attr->attrH264Cbr.outFrmRate.frmRateNum = encoder_setting->frame_rate_numerator;
+        rc_attr->attrH264Cbr.outFrmRate.frmRateDen = encoder_setting->frame_rate_denominator;
+        rc_attr->attrH264Cbr.maxGop = encoder_setting->max_group_of_pictures;
+        rc_attr->attrH264Cbr.outBitRate = bitrate ? bitrate->valueint : 500;
+        rc_attr->attrH264Cbr.maxQp = encoder_setting->max_qp;
+        rc_attr->attrH264Cbr.minQp = encoder_setting->min_qp;
+        rc_attr->attrH264Cbr.maxFPS = max_fps ? max_fps->valueint : 100;
+        rc_attr->attrH264Cbr.minFPS = min_fps ? min_fps->valueint : 1;
+        rc_attr->attrH264Cbr.IBiasLvl = ibiaslvl ? ibiaslvl->valueint : 2;
+        rc_attr->attrH264Cbr.FrmQPStep = encoder_setting->frame_qp_step;
+        rc_attr->attrH264Cbr.GOPQPStep = encoder_setting->gop_qp_step;
+        rc_attr->attrH264Cbr.AdaptiveMode = adaptive_mode ? adaptive_mode->valueint : 0;
+        rc_attr->attrH264Cbr.GOPRelation = gop_relation ? gop_relation->valueint : 0;
+      }
+    }
+    else {
+      log_error("Unknown H264 encoding mode: %s", encoder_setting->mode);
+      return -1;
+    }
   }
   else {
-    log_error("Unknown encoding mode: %s", encoder_setting->mode);
-    return -1;
-  }
-
-
-  cJSON *h264vbr_json = cJSON_GetObjectItemCaseSensitive(json, "h264vbr_settings");
-  if (h264vbr_json) {
-    cJSON *statistics_interval = cJSON_GetObjectItemCaseSensitive(h264vbr_json, "statistics_interval");
-    rc_attr->attrH264Vbr.staticTime = statistics_interval->valueint;
-
-    cJSON *max_bitrate = cJSON_GetObjectItemCaseSensitive(h264vbr_json, "max_bitrate");    
-    rc_attr->attrH264Vbr.maxBitRate = max_bitrate->valueint;
-
-    cJSON *change_pos = cJSON_GetObjectItemCaseSensitive(h264vbr_json, "change_pos");    
-    rc_attr->attrH264Vbr.changePos = change_pos->valueint;
-
-    rc_attr->attrH264Vbr.outFrmRate.frmRateNum = encoder_setting->frame_rate_numerator;
-    rc_attr->attrH264Vbr.outFrmRate.frmRateDen = encoder_setting->frame_rate_denominator;
-    rc_attr->attrH264Vbr.maxGop = encoder_setting->max_group_of_pictures;
-    rc_attr->attrH264Vbr.maxQp = encoder_setting->max_qp;
-    rc_attr->attrH264Vbr.minQp = encoder_setting->min_qp;  
-    rc_attr->attrH264Vbr.FrmQPStep = encoder_setting->frame_qp_step;
-    rc_attr->attrH264Vbr.GOPQPStep = encoder_setting->gop_qp_step;
+    /* PT_JPEG does not use H264 rate control attributes */
+    rc_attr->rcMode = 0;
   }
 
   log_info("Done setting up encoder attributes");
@@ -479,7 +502,7 @@ void print_encoder(EncoderSetting *encoder_setting)
 
 int populate_binding(Binding *binding, cJSON* json)
 {
-  int i;
+  size_t i;
   const char* attribute_names[] = {
     "source",
     "target"
@@ -501,11 +524,16 @@ int populate_binding(Binding *binding, cJSON* json)
   cJSON *source_group = cJSON_GetObjectItemCaseSensitive(source, "group");
   cJSON *source_output = cJSON_GetObjectItemCaseSensitive(source, "output");
 
-
   cJSON *target = cJSON_GetObjectItemCaseSensitive(json, "target");
   cJSON *target_device = cJSON_GetObjectItemCaseSensitive(target, "device");
   cJSON *target_group = cJSON_GetObjectItemCaseSensitive(target, "group");
   cJSON *target_output = cJSON_GetObjectItemCaseSensitive(target, "output");
+
+  if (!cJSON_IsString(source_device) || !source_group || !source_output ||
+      !cJSON_IsString(target_device) || !target_group || !target_output) {
+    log_error("Invalid binding definition in JSON");
+    return -1;
+  }
 
   binding->source.device = device_name_to_id(source_device->valuestring);
   binding->source.group = source_group->valueint;

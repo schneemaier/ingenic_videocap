@@ -3,44 +3,53 @@
 /* volatile might be necessary depending on the system/implementation in use. 
 (see "C11 draft standard n1570: 5.1.2.3") */
 volatile sig_atomic_t sigint_received = 0; 
+volatile sig_atomic_t log_rotate_requested = 0;
 
 pthread_mutex_t log_mutex = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t frame_generator_mutex;
-FILE* logfile_fp;
-int primary_log_callback_id;
+FILE* logfile_fp = NULL;
+int primary_log_callback_id = -1;
 
-snd_pcm_t *pcm_handle;
+snd_pcm_t *pcm_handle = NULL;
 
 
-/* Signal Handler for SIGINT */
+/* Signal Handler for SIGINT and SIGTERM (async-signal-safe) */
 void sigint_handler(int sig_num) 
 { 
-  // Reset handler to catch SIGINT next time. 
-  signal(SIGINT, sigint_handler);
-
+  signal(sig_num, sigint_handler);
   sigint_received = 1;
-  fflush(stdout); 
 }
 
-/* Signal Handler for SIGUSR1 / LOG_ROTATE_SIGNAL  */
+/* Signal Handler for SIGUSR1 / LOG_ROTATE_SIGNAL (async-signal-safe) */
 void logging_signal_handler(int sig_num) 
 { 
-  // Reset handler to catch LOG_ROTATE_SIGNAL next time. 
   signal(LOG_ROTATE_SIGNAL, logging_signal_handler);
-  fflush(stdout);
+  log_rotate_requested = 1;
+}
+
+/* Safely reopen log file outside signal handler context */
+void check_log_rotate(void)
+{
+  if (!log_rotate_requested) {
+    return;
+  }
+  log_rotate_requested = 0;
 
   pthread_mutex_lock(&log_mutex);
   if (logfile_fp) {
-
-    log_remove_callback_id(primary_log_callback_id);    
+    if (primary_log_callback_id >= 0) {
+      log_remove_callback_id(primary_log_callback_id);
+      primary_log_callback_id = -1;
+    }
     fflush(logfile_fp);
     fclose(logfile_fp);
     logfile_fp = NULL;
   }
 
   logfile_fp = fopen(DEFAULT_LOGFILE, "a");
-  primary_log_callback_id = log_add_fp(logfile_fp, LOGC_INFO);
-
+  if (logfile_fp) {
+    primary_log_callback_id = log_add_fp(logfile_fp, LOGC_INFO);
+  }
   pthread_mutex_unlock(&log_mutex);
 }
 
@@ -118,6 +127,7 @@ int setup_encoder(EncoderSetting *encoder_setting)
 int load_framesources(cJSON *json, CameraConfig *camera_config)
 {
   int i;
+  int count;
   cJSON *json_stream;
   cJSON *json_framesources;
 
@@ -129,10 +139,15 @@ int load_framesources(cJSON *json, CameraConfig *camera_config)
     log_error("Key 'frame_sources' not found in JSON.");
     return -1;
   }
-  camera_config->num_framesources = cJSON_GetArraySize(json_framesources);
+  count = cJSON_GetArraySize(json_framesources);
+  if (count < 0 || count > MAX_FRAMESOURCES) {
+    log_error("Invalid frame source count %d (max %d).", count, MAX_FRAMESOURCES);
+    return -1;
+  }
+  camera_config->num_framesources = count;
   log_info("Found %d frame source(s).", camera_config->num_framesources);
 
-  for (i = 0; i < camera_config->num_framesources; ++i) {
+  for (i = 0; i < count; ++i) {
     json_stream = cJSON_DetachItemFromArray(json_framesources, 0);
     
     if( populate_framesource(&camera_config->frame_sources[i], json_stream) != 0) {
@@ -145,11 +160,14 @@ int load_framesources(cJSON *json, CameraConfig *camera_config)
 
     cJSON_Delete(json_stream);
   }
+
+  return 0;
 }
 
 int load_encoders(cJSON *json, CameraConfig *camera_config)
 {
   int i;
+  int count;
   cJSON *json_stream;
   cJSON *json_encoders;
 
@@ -161,10 +179,15 @@ int load_encoders(cJSON *json, CameraConfig *camera_config)
     log_error("Key 'encoders' not found in JSON.");
     return -1;
   }
-  camera_config->num_encoders = cJSON_GetArraySize(json_encoders);
+  count = cJSON_GetArraySize(json_encoders);
+  if (count < 0 || count > MAX_ENCODERS) {
+    log_error("Invalid encoder count %d (max %d).", count, MAX_ENCODERS);
+    return -1;
+  }
+  camera_config->num_encoders = count;
   log_info("Found %d encoders.", camera_config->num_encoders);
 
-  for (i = 0; i < camera_config->num_encoders; ++i) {
+  for (i = 0; i < count; ++i) {
     json_stream = cJSON_DetachItemFromArray(json_encoders, 0);
     
     if( populate_encoder(&camera_config->encoders[i], json_stream) != 0) {
@@ -173,11 +196,15 @@ int load_encoders(cJSON *json, CameraConfig *camera_config)
       return -1;
     }
     print_encoder(&camera_config->encoders[i]);
-    setup_encoder(&camera_config->encoders[i]);
+    if (setup_encoder(&camera_config->encoders[i]) != 0) {
+      cJSON_Delete(json_stream);
+      return -1;
+    }
 
     cJSON_Delete(json_stream);
   }
 
+  return 0;
 }
 
 
@@ -228,11 +255,13 @@ int setup_binding(Binding *binding)
   }
   log_info("Success binding source to target");
 
+  return 0;
 }
 
 int load_bindings(cJSON *json, CameraConfig *camera_config)
 {
   int i;
+  int count;
   cJSON *json_stream;
   cJSON *json_bindings;
 
@@ -244,10 +273,15 @@ int load_bindings(cJSON *json, CameraConfig *camera_config)
     log_error("Key 'bindings' not found in JSON.");
     return -1;
   }
-  camera_config->num_bindings = cJSON_GetArraySize(json_bindings);
+  count = cJSON_GetArraySize(json_bindings);
+  if (count < 0 || count > MAX_BINDINGS) {
+    log_error("Invalid binding count %d (max %d).", count, MAX_BINDINGS);
+    return -1;
+  }
+  camera_config->num_bindings = count;
   log_info("Found %d bindings.", camera_config->num_bindings);
 
-  for (i = 0; i < camera_config->num_bindings; ++i) {
+  for (i = 0; i < count; ++i) {
     json_stream = cJSON_DetachItemFromArray(json_bindings, 0);
     
     if( populate_binding(&camera_config->bindings[i], json_stream) != 0) {
@@ -259,12 +293,12 @@ int load_bindings(cJSON *json, CameraConfig *camera_config)
     setup_binding(&camera_config->bindings[i]);
     cJSON_Delete(json_stream);
   }
+
+  return 0;
 }
 
 int load_general_settings(cJSON *json, CameraConfig *camera_config)
 {
-  int i;
-  cJSON *json_stream;
   cJSON *json_general_settings;
 
   log_info("Loading general settings");
@@ -283,25 +317,12 @@ int load_general_settings(cJSON *json, CameraConfig *camera_config)
   cJSON *timestamp_location = cJSON_GetObjectItemCaseSensitive(json_general_settings, "timestamp_location");
   cJSON *enable_audio = cJSON_GetObjectItemCaseSensitive(json_general_settings, "enable_audio");
 
-  camera_config->flip_vertical = flip_vertical->valueint;
-  camera_config->flip_horizontal = flip_horizontal->valueint;
-  camera_config->show_timestamp = show_timestamp->valueint;
-
-  camera_config->timestamp_24h = 0;
-  if (timestamp_24h) {
-    camera_config->timestamp_24h = timestamp_24h->valueint;
-  }
-
-  camera_config->timestamp_location = 0;
-  if (timestamp_location) {
-    camera_config->timestamp_location = timestamp_location->valueint;
-  }
-
-  camera_config->enable_audio = 0;
-  if (enable_audio) {
-    camera_config->enable_audio = enable_audio->valueint;
-  }
-
+  camera_config->flip_vertical = flip_vertical ? flip_vertical->valueint : 0;
+  camera_config->flip_horizontal = flip_horizontal ? flip_horizontal->valueint : 0;
+  camera_config->show_timestamp = show_timestamp ? show_timestamp->valueint : 0;
+  camera_config->timestamp_24h = timestamp_24h ? timestamp_24h->valueint : 0;
+  camera_config->timestamp_location = timestamp_location ? timestamp_location->valueint : 0;
+  camera_config->enable_audio = enable_audio ? enable_audio->valueint : 0;
 
   print_general_settings(camera_config);
 
@@ -309,12 +330,21 @@ int load_general_settings(cJSON *json, CameraConfig *camera_config)
 }
   
 
-void load_configuration(cJSON *json, CameraConfig *camera_config)
+int load_configuration(cJSON *json, CameraConfig *camera_config)
 {
-  load_general_settings(json, camera_config);
-  load_framesources(json, camera_config);
-  load_encoders(json, camera_config);
-  load_bindings(json, camera_config);
+  if (load_general_settings(json, camera_config) != 0) {
+    return -1;
+  }
+  if (load_framesources(json, camera_config) != 0) {
+    return -1;
+  }
+  if (load_encoders(json, camera_config) != 0) {
+    return -1;
+  }
+  if (load_bindings(json, camera_config) != 0) {
+    return -1;
+  }
+  return 0;
 }
 
 
@@ -332,76 +362,100 @@ int find_framesource_by_id(FrameSource frame_sources[], int num_framesources, in
 
 void start_frame_producer_threads(CameraConfig *camera_config)
 {
-  int ret, i;
+  int ret;
+  uint32_t i;
   pthread_t thread_ids[MAX_ENCODERS];
+  int encoder_thread_started[MAX_ENCODERS] = {0};
   EncoderThreadParams encoder_thread_params[MAX_ENCODERS];
 
   pthread_t audio_thread_id;
+  int audio_thread_started = 0;
   pthread_t timestamp_osd_thread_id;
+  int timestamp_osd_thread_started = 0;
   pthread_t night_vision_thread_id;
-  pthread_t real_time_configuration_thread_id;
+  int night_vision_thread_started = 0;
 
 
-  if(camera_config->enable_audio) {
+  if (camera_config->enable_audio && pcm_handle != NULL) {
     log_info("Starting audio thread");
     ret = pthread_create(&audio_thread_id, NULL, audio_thread_entry_start, NULL);
-    if (ret < 0) {
+    if (ret != 0) {
       log_error("Error creating audio thread");
+    } else {
+      audio_thread_started = 1;
     }
   }
 
   log_info("Starting timestamp OSD thread");
   ret = pthread_create(&timestamp_osd_thread_id, NULL, timestamp_osd_entry_start, camera_config);
-  if (ret < 0) {
+  if (ret != 0) {
     log_error("Error creating timestamp OSD thread");
+  } else {
+    timestamp_osd_thread_started = 1;
   }
 
   log_info("Starting night vision thread");
   ret = pthread_create(&night_vision_thread_id, NULL, night_vision_entry_start, camera_config);
-  if (ret < 0) {
+  if (ret != 0) {
     log_error("Error creating night vision thread");
+  } else {
+    night_vision_thread_started = 1;
   }
 
+  /*
   log_info("Starting real time configuration thread");
   ret = pthread_create(&real_time_configuration_thread_id, NULL, real_time_configuration_start, camera_config);
   if (ret < 0) {
     log_error("Error creating real time configuration thread");
   }
-
+  */
 
   log_info("Starting frame producer threads for each encoder");
 
   for (i = 0; i < camera_config->num_encoders; i++) {
-    log_info("Creating thread for encoder[%d]", i);
+    log_info("Creating thread for encoder[%u]", i);
 
     encoder_thread_params[i].encoder  = &camera_config->encoders[i];
 
     ret = pthread_create(&thread_ids[i], NULL, produce_frames, &encoder_thread_params[i]);
 
-    if (ret < 0) {
-      log_error("Error creating thread for encoder[%d].", i);
+    if (ret != 0) {
+      log_error("Error creating thread for encoder[%u].", i);
+    } else {
+      encoder_thread_started[i] = 1;
+      log_info("Thread %lu started.", (unsigned long)thread_ids[i]);
     }
-
-    log_info("Thread %d started.", thread_ids[i]);
     sleep(2);
   }
 
   for (i = 0; i < camera_config->num_encoders; i++) {
-    log_info("Waiting for encoder thread_id %d to finish.", thread_ids[i]);
-    pthread_join(thread_ids[i], NULL);
+    if (encoder_thread_started[i]) {
+      log_info("Waiting for encoder thread_id %lu to finish.", (unsigned long)thread_ids[i]);
+      pthread_join(thread_ids[i], NULL);
+    }
   }
 
-  log_info("Waiting for audio thread %d to finish.", audio_thread_id);
-  pthread_join(audio_thread_id, NULL);
+  if (audio_thread_started) {
+    log_info("Waiting for audio thread %lu to finish.", (unsigned long)audio_thread_id);
+    pthread_join(audio_thread_id, NULL);
+  }
 
-  log_info("Waiting for OSD timestamp thread %d to finish.", timestamp_osd_thread_id);
-  pthread_join(timestamp_osd_thread_id, NULL);
+  if (timestamp_osd_thread_started) {
+    log_info("Waiting for OSD timestamp thread %lu to finish.", (unsigned long)timestamp_osd_thread_id);
+    pthread_join(timestamp_osd_thread_id, NULL);
+  }
+
+  if (night_vision_thread_started) {
+    log_info("Waiting for night vision thread %lu to finish.", (unsigned long)night_vision_thread_id);
+    pthread_join(night_vision_thread_id, NULL);
+  }
 
 }
 
 int enable_framesources(CameraConfig *camera_config)
 {
-  int ret, i;
+  int ret;
+  uint32_t i;
 
   for (i = 0; i < camera_config->num_framesources; ++i) {
 
@@ -414,6 +468,7 @@ int enable_framesources(CameraConfig *camera_config)
     log_info("Enabled FrameSource with id %d", camera_config->frame_sources[i].id);
   }
 
+  return 0;
 }
 
 void lock_callback(bool lock, void* udata) {
@@ -429,36 +484,18 @@ int main(int argc, const char *argv[])
 {
   CameraConfig camera_config;
 
-  int i, ret;
-  char *r;
+  int ret;
   IMPSensorInfo sensor_info;
 
-
   // Variables related to parsing the JSON config file
-  char filename[255];
+  char filename[256];
   struct stat filestatus;
   FILE *fp;
-  int file_size;
-  char* file_contents;
-  cJSON *json;
+  size_t file_size;
+  char* file_contents = NULL;
+  cJSON *json = NULL;
 
-  cJSON *json_stream_settings;
-  cJSON *json_stream;
-  cJSON *json_framesources;
-  cJSON *json_encoders;
-
-
-  cJSON *settings;
-
-
-  int num_framesources;
-  FrameSource frame_sources[MAX_FRAMESOURCES];
-  IMPFSChnAttr frame_source_attributes[MAX_FRAMESOURCES];
-
-  int num_encoders;
-  EncoderSetting encoders[MAX_ENCODERS];
-
-
+  memset(&camera_config, 0, sizeof(camera_config));
 
   if (argc != 2) {
     printf("./videocapture <json config file>\n");
@@ -466,6 +503,7 @@ int main(int argc, const char *argv[])
   }
 
   signal(SIGINT, sigint_handler);
+  signal(SIGTERM, sigint_handler);
   signal(LOG_ROTATE_SIGNAL, logging_signal_handler);
 
 
@@ -473,52 +511,51 @@ int main(int argc, const char *argv[])
   log_set_level(LOGC_INFO);
   log_set_lock(lock_callback, &log_mutex);
   logfile_fp = fopen(DEFAULT_LOGFILE, "w+");
-  primary_log_callback_id = log_add_fp(logfile_fp, LOGC_INFO);
+  if (logfile_fp != NULL) {
+    primary_log_callback_id = log_add_fp(logfile_fp, LOGC_INFO);
+  }
   
 
   // Reading the JSON file into memory  
-  r = strcpy(filename, argv[1]);
-  if (r == NULL) {
-    log_error("Error copying json config path.");
+  if (snprintf(filename, sizeof(filename), "%s", argv[1]) >= (int)sizeof(filename)) {
+    log_error("JSON config path is too long.");
     return -1;
   }
 
-  if ( stat(filename, &filestatus) != 0) {
+  if (stat(filename, &filestatus) != 0) {
     log_error("File %s not found\n", filename);
     return -1;
   }
 
-  file_size = filestatus.st_size;
-  file_contents = (char *)malloc(filestatus.st_size);
-  if ( file_contents == NULL) {
-    log_error("Memory error: unable to allocate %d bytes\n", file_size);
+  if (filestatus.st_size <= 0) {
+    log_error("File %s is empty\n", filename);
+    return -1;
+  }
+
+  file_size = (size_t)filestatus.st_size;
+  file_contents = (char *)malloc(file_size + 1);
+  if (file_contents == NULL) {
+    log_error("Memory error: unable to allocate %zu bytes\n", file_size);
     return -1;
   }
 
   fp = fopen(filename, "rt");
-
   if (fp == NULL) {
     log_error("Unable to open %s", filename);
-    fclose(fp);
     free(file_contents);
     return -1;
   }
 
-  if ( fread(file_contents, file_size, 1, fp) != 1 ) {
+  if (fread(file_contents, file_size, 1, fp) != 1) {
     log_error("Unable to read contents of %s", filename);
     fclose(fp);
     free(file_contents);
     return -1;
   }
+  file_contents[file_size] = '\0';
   fclose(fp);
 
-  initialize_sensor(&sensor_info);
-
-  if(camera_config.enable_audio) {
-    initialize_audio();
-  }
-
-  // Parsing the JSON file
+  // Parsing the JSON file before initializing hardware
   json = cJSON_ParseWithLength(file_contents, file_size);
   if (json == NULL) {
     log_error("Unable to parse JSON data");
@@ -529,6 +566,12 @@ int main(int argc, const char *argv[])
     {
       log_error("Error before: %s", error_ptr);
     }
+    return -1;
+  }
+
+  if (initialize_sensor(&sensor_info) != 0) {
+    log_error("Failed to initialize sensor.");
+    free(file_contents);
     cJSON_Delete(json);
     return -1;
   }
@@ -536,22 +579,42 @@ int main(int argc, const char *argv[])
   ret = IMP_IVS_CreateGroup(0);
   if (ret < 0) {
     log_error("IMP_IVS_CreateGroup failed.");
+    sensor_cleanup(&sensor_info);
+    free(file_contents);
+    cJSON_Delete(json);
     return -1;
   }
 
   ret = IMP_OSD_CreateGroup(0);
   if (ret < 0) {
     log_error("IMP_OSD_CreateGroup(0) failed");
+    sensor_cleanup(&sensor_info);
+    free(file_contents);
+    cJSON_Delete(json);
     return -1;
   }
   
-  load_configuration(json, &camera_config);
+  if (load_configuration(json, &camera_config) != 0) {
+    log_error("Failed to load configuration.");
+    sensor_cleanup(&sensor_info);
+    free(file_contents);
+    cJSON_Delete(json);
+    return -1;
+  }
+
+  if (camera_config.enable_audio) {
+    initialize_audio();
+  }
+
   configure_video_tuning_parameters(&camera_config);
   enable_framesources(&camera_config);
 
 
   if (pthread_mutex_init(&frame_generator_mutex, NULL) != 0) { 
     log_error("Failed to initialize frame_generator_mutex.");
+    sensor_cleanup(&sensor_info);
+    free(file_contents);
+    cJSON_Delete(json);
     return -1;
   } 
 
@@ -564,13 +627,14 @@ int main(int argc, const char *argv[])
   log_info("All threads completed. Cleaning up.");
   sensor_cleanup(&sensor_info);
 
-
-err:
-
   free(file_contents);
   cJSON_Delete(json);
   pthread_mutex_destroy(&frame_generator_mutex); 
 
+  if (logfile_fp != NULL) {
+    fclose(logfile_fp);
+    logfile_fp = NULL;
+  }
 
   return 0;
 }
