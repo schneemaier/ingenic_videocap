@@ -67,9 +67,13 @@
 extern volatile sig_atomic_t sigint_received;
 extern volatile sig_atomic_t log_rotate_requested;
 
+#define AUDIO_SAMPLE_RATE_HZ	16000
+#define AUDIO_NUM_PER_FRM		640
+
 void check_log_rotate(void);
 int initialize_sensor(IMPSensorInfo *sensor_info);
-int initialize_audio();
+int initialize_audio(void);
+int audio_cleanup(void);
 int configure_video_tuning_parameters(CameraConfig *camera_config);
 int create_encoding_group(int group_id);
 int setup_encoding_engine(FrameSource* frame_source, EncoderSetting* encoder_setting);

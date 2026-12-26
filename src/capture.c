@@ -134,7 +134,26 @@ int initialize_sensor(IMPSensorInfo *sensor_info)
 
 int configure_video_tuning_parameters(CameraConfig *camera_config)
 {
+  uint32_t fps_num = 15;
+  uint32_t fps_den = 1;
+
   log_info("Configuring video tuning parameters");
+
+  if (camera_config->num_framesources > 0 &&
+      camera_config->frame_sources[0].frame_rate_numerator > 0 &&
+      camera_config->frame_sources[0].frame_rate_denominator > 0) {
+    fps_num = camera_config->frame_sources[0].frame_rate_numerator;
+    fps_den = camera_config->frame_sources[0].frame_rate_denominator;
+  }
+  if (fps_den == 1) {
+    if (fps_num < 5) fps_num = 5;
+    if (fps_num > 25) fps_num = 25;
+  }
+
+  log_info("Setting sensor FPS to %u/%u", fps_num, fps_den);
+  if (IMP_ISP_Tuning_SetSensorFPS(fps_num, fps_den) != 0) {
+    log_warn("IMP_ISP_Tuning_SetSensorFPS(%u, %u) failed; using sensor default FPS", fps_num, fps_den);
+  }
 
   // Sharpness
   IMP_ISP_Tuning_SetSharpness(50);
@@ -159,7 +178,41 @@ int configure_video_tuning_parameters(CameraConfig *camera_config)
   return 0;
 }
 
-int initialize_audio()
+static int audio_ai_enabled = 0;
+static int audio_chn_enabled = 0;
+static int audio_hpf_enabled = 0;
+static int audio_ns_enabled = 0;
+
+int audio_cleanup(void)
+{
+  int device_id = 1;
+  int audio_channel_id = 0;
+
+  if (pcm_handle != NULL) {
+    snd_pcm_drop(pcm_handle);
+    snd_pcm_close(pcm_handle);
+    pcm_handle = NULL;
+  }
+  if (audio_ns_enabled) {
+    IMP_AI_DisableNs();
+    audio_ns_enabled = 0;
+  }
+  if (audio_hpf_enabled) {
+    IMP_AI_DisableHpf();
+    audio_hpf_enabled = 0;
+  }
+  if (audio_chn_enabled) {
+    IMP_AI_DisableChn(device_id, audio_channel_id);
+    audio_chn_enabled = 0;
+  }
+  if (audio_ai_enabled) {
+    IMP_AI_Disable(device_id);
+    audio_ai_enabled = 0;
+  }
+  return 0;
+}
+
+int initialize_audio(void)
 {
   int ret;
   int device_id = 1;
@@ -168,32 +221,25 @@ int initialize_audio()
   IMPAudioIOAttr audio_settings;
   IMPAudioIChnParam audio_channel_params;
 
-  log_info("Initializing audio settings");
+  snd_pcm_hw_params_t *pcm_hw_params;
+  unsigned int sample_rate = AUDIO_SAMPLE_RATE_HZ;
+  unsigned int audio_channels = 1;
+  snd_pcm_uframes_t period_size = AUDIO_NUM_PER_FRM;
+  snd_pcm_uframes_t buffer_size = AUDIO_NUM_PER_FRM * 8;
 
-  audio_settings.samplerate = AUDIO_SAMPLE_RATE_48000;
+  log_info("Initializing audio settings (%u Hz, mono, 16-bit)", sample_rate);
+
+  memset(&audio_settings, 0, sizeof(audio_settings));
+  audio_settings.samplerate = AUDIO_SAMPLE_RATE_16000;
   audio_settings.bitwidth = AUDIO_BIT_WIDTH_16;
-  audio_settings.soundmode = AUDIO_SOUND_MODE_MONO; 
-
-  // Number of audio frames to cache (max is 50) 
-  audio_settings.frmNum = MAX_AUDIO_FRAME_NUM;
-
-  // Number of sampling points per frame
-  audio_settings.numPerFrm = 1920;
+  audio_settings.soundmode = AUDIO_SOUND_MODE_MONO;
+  audio_settings.frmNum = 30;
+  audio_settings.numPerFrm = AUDIO_NUM_PER_FRM;
   audio_settings.chnCnt = 1;
 
-
-
-  // ALSA
-  snd_pcm_hw_params_t *pcm_hw_params;
-  unsigned int sample_rate, audio_channels;
-
-
-
-
   ret = IMP_AI_SetPubAttr(device_id, &audio_settings);
-
-  if(ret < 0){
-    log_error("Error in setting attributes for audio encoder\n");
+  if (ret < 0) {
+    log_error("Error in setting attributes for audio input: %d", ret);
     return -1;
   }
 
@@ -203,114 +249,96 @@ int initialize_audio()
   log_info("Max frames to cache: %d", audio_settings.frmNum);
   log_info("Samples per frame: %d", audio_settings.numPerFrm);
 
-  /* Step 2: enable AI device. */
   ret = IMP_AI_Enable(device_id);
-  if(ret != 0) {
+  if (ret != 0) {
     log_error("Error enabling the audio device: %d", device_id);
     return -1;
   }
+  audio_ai_enabled = 1;
 
-
-  // Set audio channel attributes of device
-
-  // Audio frame buffer depth
+  memset(&audio_channel_params, 0, sizeof(audio_channel_params));
   audio_channel_params.usrFrmDepth = 20;
 
   ret = IMP_AI_SetChnParam(device_id, audio_channel_id, &audio_channel_params);
-  if(ret != 0) {
+  if (ret != 0) {
     log_error("Error setting the audio channel parameters for device %d", device_id);
+    audio_cleanup();
     return -1;
   }
 
-  // Step 4: enable AI channel.
   ret = IMP_AI_EnableChn(device_id, audio_channel_id);
-  if(ret != 0) {
+  if (ret != 0) {
     log_error("Error enabling audio channel");
+    audio_cleanup();
     return -1;
   }
+  audio_chn_enabled = 1;
 
-  /* Step 5: Set audio channel volume. */
-  ret = IMP_AI_SetVol(device_id, audio_channel_id, 70);
-  if(ret != 0) {
-    log_error("Error setting the audio channel volume");
-    return -1;
-  }  
+  /* Set hardware mic gain (0..31) and software volume (-30..120, 60 = 0dB) */
+  if (IMP_AI_SetGain(device_id, audio_channel_id, 25) != 0) {
+    log_warn("IMP_AI_SetGain failed; continuing with default gain");
+  }
+  if (IMP_AI_SetVol(device_id, audio_channel_id, 70) != 0) {
+    log_warn("IMP_AI_SetVol failed; continuing with default volume");
+  }
 
+  /* High-pass filter and WebRTC noise suppression (supported at 8kHz / 16kHz) */
+  if (IMP_AI_EnableHpf(&audio_settings) == 0) {
+    audio_hpf_enabled = 1;
+  } else {
+    log_warn("IMP_AI_EnableHpf failed; continuing without HPF");
+  }
 
-  // Enable hardware noise suppression
-  // 4 levels to pick from:
-  //
-  // NS_LOW  
-  // NS_MODERATE
-  // NS_HIGH
-  // NS_VERYHIGH
-  ret = IMP_AI_EnableNs(&audio_settings, NS_HIGH);
-  if(ret != 0) {
-    log_error("Error enable hardware noise suppression.");
-    return -1;
-  }  
+  if (IMP_AI_EnableNs(&audio_settings, NS_MODERATE) == 0) {
+    audio_ns_enabled = 1;
+  } else {
+    log_warn("IMP_AI_EnableNs failed; continuing without NS");
+  }
 
-  // ALSA loopback device setup
-  // Found good sample code here: https://gist.github.com/ghedo/963382/98f730d61dad5b6fdf0c4edb7a257c5f9700d83b
-
-  // The last argument of 0 indicates I want blocking mode
-  ret = snd_pcm_open(&pcm_handle, "hw:0,0", SND_PCM_STREAM_PLAYBACK, 0);
-  if(ret != 0) {
-    log_error("Error opening ALSA PCM loopback device.");
+  /* Open explicit ALSA loopback playback substream 0 (paired with capture hw:0,1,0) */
+  ret = snd_pcm_open(&pcm_handle, "hw:0,0,0", SND_PCM_STREAM_PLAYBACK, 0);
+  if (ret < 0) {
+    log_error("Error opening ALSA PCM loopback device hw:0,0,0: %s", snd_strerror(ret));
     pcm_handle = NULL;
+    audio_cleanup();
     return -1;
   }
 
-
-
-  /* Allocate parameters object and fill it with default values*/
   snd_pcm_hw_params_alloca(&pcm_hw_params);
-  snd_pcm_hw_params_any(pcm_handle, pcm_hw_params);
-
-
-  audio_channels = 1;
-  sample_rate = 48000;
-
-
-  /* Set parameters */
-  if ((ret = snd_pcm_hw_params_set_access(pcm_handle, pcm_hw_params, SND_PCM_ACCESS_RW_INTERLEAVED)) < 0) {    
-    log_error("ERROR: Can't set interleaved mode. %s\n", snd_strerror(ret));
+  if ((ret = snd_pcm_hw_params_any(pcm_handle, pcm_hw_params)) < 0 ||
+      (ret = snd_pcm_hw_params_set_access(pcm_handle, pcm_hw_params, SND_PCM_ACCESS_RW_INTERLEAVED)) < 0 ||
+      (ret = snd_pcm_hw_params_set_format(pcm_handle, pcm_hw_params, SND_PCM_FORMAT_S16_LE)) < 0 ||
+      (ret = snd_pcm_hw_params_set_channels(pcm_handle, pcm_hw_params, audio_channels)) < 0 ||
+      (ret = snd_pcm_hw_params_set_rate_near(pcm_handle, pcm_hw_params, &sample_rate, 0)) < 0) {
+    log_error("ERROR: Failed to configure ALSA hw params: %s", snd_strerror(ret));
+    audio_cleanup();
+    return -1;
   }
 
-  if ((ret = snd_pcm_hw_params_set_format(pcm_handle, pcm_hw_params, SND_PCM_FORMAT_S16_LE)) < 0)  {
-    log_error("ERROR: Can't set format. %s\n", snd_strerror(ret));
+  snd_pcm_hw_params_set_period_size_near(pcm_handle, pcm_hw_params, &period_size, 0);
+  snd_pcm_hw_params_set_buffer_size_near(pcm_handle, pcm_hw_params, &buffer_size);
+
+  if ((ret = snd_pcm_hw_params(pcm_handle, pcm_hw_params)) < 0) {
+    log_error("ERROR: Can't apply ALSA hardware parameters: %s", snd_strerror(ret));
+    audio_cleanup();
+    return -1;
   }
 
-  if ((ret = snd_pcm_hw_params_set_channels(pcm_handle, pcm_hw_params, audio_channels)) < 0) {
-    log_error("ERROR: Can't set channels number. %s\n", snd_strerror(ret));
+  if ((ret = snd_pcm_prepare(pcm_handle)) < 0) {
+    log_error("ERROR: Can't prepare ALSA PCM device: %s", snd_strerror(ret));
+    audio_cleanup();
+    return -1;
   }
-
-  if ((ret = snd_pcm_hw_params_set_rate_near(pcm_handle, pcm_hw_params, &sample_rate, 0)) < 0) {    
-    log_error("ERROR: Can't set rate. %s\n", snd_strerror(ret));  
-  }
-
-
-  /* Write parameters */
-  if ((ret = snd_pcm_hw_params(pcm_handle, pcm_hw_params)) < 0) {    
-    log_error("ERROR: Can't set hardware parameters. %s\n", snd_strerror(ret));
-  }
-
-
-
-  log_info("PCM name: %s", snd_pcm_name(pcm_handle));
-  log_info("PCM state: %s", snd_pcm_state_name(snd_pcm_state(pcm_handle)));
 
   snd_pcm_hw_params_get_channels(pcm_hw_params, &audio_channels);
-  log_info("PCM channels: %u", audio_channels);
-
   snd_pcm_hw_params_get_rate(pcm_hw_params, &sample_rate, 0);
-  log_info("PCM sample rate: %u bps", sample_rate);
-
+  log_info("PCM name: %s, state: %s, channels: %u, rate: %u Hz, period: %lu, buffer: %lu",
+           snd_pcm_name(pcm_handle),
+           snd_pcm_state_name(snd_pcm_state(pcm_handle)),
+           audio_channels, sample_rate,
+           (unsigned long)period_size, (unsigned long)buffer_size);
 
   log_info("Audio initialization complete");
-
-  // initialize_capture_side_audio();
-
   return 0;
 }
 
@@ -705,55 +733,64 @@ void *timestamp_osd_entry_start(void *timestamp_osd_thread_params)
 void *audio_thread_entry_start(void *audio_thread_params)
 {
   int ret;
-
-  // Audio device
   int audio_device_id = 1;
   int audio_channel_id = 0;
   IMPAudioFrame audio_frame;
   int num_samples;
   short pcm_audio_data[1920 * 2];
 
-  while(!sigint_received) {
+  (void)audio_thread_params;
+
+  while (!sigint_received) {
+    if (pcm_handle == NULL) {
+      break;
+    }
 
     ret = IMP_AI_PollingFrame(audio_device_id, audio_channel_id, 1000);
     if (ret < 0) {
-      log_error("Error or timeout polling for audio frame");
-      pthread_exit(NULL);
+      log_warn("Timeout polling for audio frame; retrying");
+      continue;
     }
 
     ret = IMP_AI_GetFrame(audio_device_id, audio_channel_id, &audio_frame, BLOCK);
     if (ret < 0) {
-      log_error("Error getting audio frame data");
-      pthread_exit(NULL);
+      log_error("Error getting audio frame data: %d", ret);
+      continue;
     }
 
-    if ((size_t)audio_frame.len > sizeof(pcm_audio_data)) {
-      log_error("Audio frame length %d exceeds buffer size %zu", audio_frame.len, sizeof(pcm_audio_data));
+    if (audio_frame.len <= 0 || (size_t)audio_frame.len > sizeof(pcm_audio_data)) {
+      log_error("Invalid audio frame length %d (buffer size %zu)", audio_frame.len, sizeof(pcm_audio_data));
       IMP_AI_ReleaseFrame(audio_device_id, audio_channel_id, &audio_frame);
       continue;
     }
 
-    num_samples = audio_frame.len / sizeof(short);
-
-    memcpy(pcm_audio_data, (void *)audio_frame.virAddr, audio_frame.len );
+    num_samples = audio_frame.len / (int)sizeof(short);
+    memcpy(pcm_audio_data, (void *)audio_frame.virAddr, (size_t)audio_frame.len);
 
     ret = IMP_AI_ReleaseFrame(audio_device_id, audio_channel_id, &audio_frame);
-    if(ret != 0) {
-      log_error("Error releasing audio frame");
-      pthread_exit(NULL);
+    if (ret != 0) {
+      log_error("Error releasing audio frame: %d", ret);
     }
 
-    ret = snd_pcm_writei(pcm_handle, pcm_audio_data, num_samples);
-
-    if ( ret == -EPIPE) {
-      log_error("Buffer underrun when writing to ALSA loopback device");
-      snd_pcm_prepare(pcm_handle);
+    /* Write all samples to ALSA loopback, recovering cleanly from xruns/signals */
+    int offset = 0;
+    int retries = 0;
+    while (offset < num_samples && !sigint_received) {
+      snd_pcm_sframes_t written = snd_pcm_writei(pcm_handle, pcm_audio_data + offset, (snd_pcm_uframes_t)(num_samples - offset));
+      if (written > 0) {
+        offset += (int)written;
+        retries = 0;
+      } else if (written == -EAGAIN) {
+        continue;
+      } else {
+        int rec = snd_pcm_recover(pcm_handle, (int)written, 1);
+        if (rec < 0 || ++retries > 3) {
+          log_error("ALSA loopback write error: %s", snd_strerror((int)written));
+          snd_pcm_prepare(pcm_handle);
+          break;
+        }
+      }
     }
-
-    if (ret < 0) {
-      log_error("ERROR. Can't write to PCM device. %s\n", snd_strerror(ret));
-    }
-
   }
 
   return NULL;

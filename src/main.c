@@ -603,7 +603,9 @@ int main(int argc, const char *argv[])
   }
 
   if (camera_config.enable_audio) {
-    initialize_audio();
+    if (initialize_audio() != 0) {
+      log_warn("Audio initialization failed; continuing with video only.");
+    }
   }
 
   configure_video_tuning_parameters(&camera_config);
@@ -612,6 +614,7 @@ int main(int argc, const char *argv[])
 
   if (pthread_mutex_init(&frame_generator_mutex, NULL) != 0) { 
     log_error("Failed to initialize frame_generator_mutex.");
+    audio_cleanup();
     sensor_cleanup(&sensor_info);
     free(file_contents);
     cJSON_Delete(json);
@@ -625,6 +628,7 @@ int main(int argc, const char *argv[])
 
   // Resume execution
   log_info("All threads completed. Cleaning up.");
+  audio_cleanup();
   sensor_cleanup(&sensor_info);
 
   free(file_contents);
