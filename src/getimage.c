@@ -43,8 +43,8 @@ int print_caps(int fd)
       caps.driver,
       caps.card,
       caps.bus_info,
-      (caps.version>>16)&&0xff,
-      (caps.version>>24)&&0xff,
+      (caps.version >> 16) & 0xff,
+      (caps.version >> 8) & 0xff,
       caps.capabilities);
 
 
@@ -102,17 +102,18 @@ int init_mmap(int fd)
   }
 
   buffer = mmap (NULL, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, buf.m.offset);
+  if (buffer == MAP_FAILED) {
+    perror("Mapping Buffer");
+    return 1;
+  }
   log_info("Length: %d\nAddress: %p\n", buf.length, buffer);
   log_info("Image Length: %d\n", buf.bytesused);
 
   return 0;
 }
 
-int capture_image(int fd, char *output_mode)
+int capture_image(int fd, const char *output_dest, const char *output_mode)
 {
-
-  int ret;
-
   struct v4l2_buffer buf = {0};
   buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
   buf.memory = V4L2_MEMORY_MMAP;
@@ -153,14 +154,8 @@ int capture_image(int fd, char *output_mode)
   // When retrieving the frame it will return the full number of bytes
   // even though it is a JPEG image. So look for the end of the JPEG marker
   // and only write out those bytes
-
-
-  FILE * fp;
-  fp = fopen("/tmp/out.jpg", "wb");
-
-  char eof_jpeg_marker[2] = {0xff, 0xd9};
-
-  char *last_needle = NULL;
+  const char *out_path = (output_dest != NULL) ? output_dest : "/tmp/out.jpg";
+  unsigned char eof_jpeg_marker[2] = {0xff, 0xd9};
 
   char *eof = (char *)memmem(buffer, buf.bytesused, eof_jpeg_marker, 2);
 
@@ -169,13 +164,18 @@ int capture_image(int fd, char *output_mode)
     return 1;
   }
 
-  int jpeg_bytes = eof - (char *)buffer;
+  int jpeg_bytes = (int)(eof - (char *)buffer);
   log_info("Calculated size of JPEG as %d\n", jpeg_bytes);
-  fwrite((void *)buffer, jpeg_bytes+2, 1, fp);
+
+  FILE *fp = fopen(out_path, "wb");
+  if (fp == NULL) {
+    perror("Opening output file");
+    return 1;
+  }
+  fwrite((void *)buffer, jpeg_bytes + 2, 1, fp);
   fclose(fp);
 
-  
-  log_info("Image saved to: /tmp/out.jpg");
+  log_info("Image saved to: %s", out_path);
 
 
   char content_type_mixed_replace[] = "Content-type: multipart/x-mixed-replace;boundary=--boundarydonotcross\r\n";
@@ -188,12 +188,11 @@ int capture_image(int fd, char *output_mode)
     fwrite(content_type_mixed_replace, strlen(content_type_mixed_replace), 1, stdout);
     fwrite(boundary, strlen(boundary), 1, stdout);
     fwrite(content_type_image_jpg, strlen(content_type_image_jpg), 1, stdout);
+
+    snprintf(content_length_header, sizeof(content_length_header), "Content-length: %d\r\n\r\n", jpeg_bytes + 2);
     fwrite(content_length_header, strlen(content_length_header), 1, stdout);
 
-    sprintf(content_length_header, "Content-length: %d\r\n\r\n", jpeg_bytes+2);
-    fwrite(content_length_header, strlen(content_length_header), 1, stdout);
-
-    fwrite((void *)buffer, jpeg_bytes+2, 1, stdout);
+    fwrite((void *)buffer, jpeg_bytes + 2, 1, stdout);
 
     fwrite("\r\n", 2, 1, stdout);
     fwrite(boundary, strlen(boundary), 1, stdout);      
@@ -232,11 +231,16 @@ int main(int argc, char *argv[])
     }
   }
 
+  if (v4l2_device == NULL) {
+    fprintf(stderr, "Usage: %s -d <v4l2_device> [-o <output_file>] [-f mjpeghttp] [-v <level>]\n", argv[0]);
+    return 1;
+  }
 
   // Configure logging
   switch (verbosity_level) {
     case 0:
       log_set_level(LOGC_FATAL);
+      break;
     case 1:
       log_set_level(LOGC_ERROR);
       break;
@@ -265,14 +269,17 @@ int main(int argc, char *argv[])
   }
 
   if(print_caps(fd)) {
+    close(fd);
     return 1;
   }
 
   if(init_mmap(fd)) {
+    close(fd);
     return 1;
   }
 
-  if(capture_image(fd, output_mode)) {
+  if(capture_image(fd, output_dest, output_mode)) {
+    close(fd);
     return 1;
   }
 

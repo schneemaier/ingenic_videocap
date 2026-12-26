@@ -88,9 +88,9 @@ void updateNightMode() {
         int ret;
         if(verbose) printf("Night Mode %s\n", nightModeEnabled ? "Enabled" : "Disabled");
         if(nightModeEnabled && nightChangeCmd != NULL){
-              strncpy(buf, nightChangeCmd, sizeof(buf));
+              snprintf(buf, sizeof(buf), "%s", nightChangeCmd);
         }else if(!nightModeEnabled && dayChangeCmd != NULL){
-              strncpy(buf, dayChangeCmd, sizeof(buf));
+              snprintf(buf, sizeof(buf), "%s", dayChangeCmd);
         }else{
               snprintf(buf, sizeof(buf), "%s %s\n", nightModeCmd, nightModeEnabled ? "on" : "off");
         }
@@ -115,7 +115,7 @@ void usage() {
         printf("-d <int>        Delay (in seconds) between averaged reads (default: %d)\n", delayBetweenReads);
         printf("-n <int>        Number of averaged samples to window average for thresholding (default: %d)\n", windowSize);
         printf("-O <float>      Turn on night mode when window average value drops below this threshold (default: %.2lf)\n", thresholdOn);
-        printf("-F <floag>      Turn off night mode when window average value goes above this threshold (default: %.2lf)\n", thresholdOff);
+        printf("-F <float>      Turn off night mode when window average value goes above this threshold (default: %.2lf)\n", thresholdOff);
         printf("-h              Print this usage statement and exit\n");
         return;
 }
@@ -124,7 +124,7 @@ int main(int argc, char *argv[]) {
         int opt;
         int windowIndex = 0;
         bool windowFull = false;
-        double *window = (double *)malloc(sizeof(double) * windowSize);
+        double *window = NULL;
         bool use_software_method = false;
 
         while((opt = getopt(argc, argv, "D:c:y:g:a:d:n:O:F:vShj:w:1:2:3:")) != -1) {
@@ -198,6 +198,16 @@ int main(int argc, char *argv[]) {
           return software_method();
         }
 
+        if (windowSize < 1) {
+          fprintf(stderr, "ERROR: windowSize must be >= 1\n");
+          return 1;
+        }
+        window = (double *)malloc(sizeof(double) * windowSize);
+        if (window == NULL) {
+          fprintf(stderr, "ERROR: failed to allocate window buffer\n");
+          return 1;
+        }
+
         while(true) {
                 double value;
                 int ret = jzAuxReadAverage(device, &value, readAverageCount);
@@ -231,6 +241,7 @@ int main(int argc, char *argv[]) {
                 sleep(delayBetweenReads);
         }
 
+        free(window);
         return 0;
 }
 #define ISP_INFO  "/proc/jz/isp/isp_info"
@@ -244,21 +255,22 @@ int readIspInfo(unsigned int *exposure, unsigned int *iridix, unsigned int *colo
   char buf[100];
   int ret=0;
 
-  buf[99] = 0;
   if(!exposure || !iridix || !colortemp){
     fprintf(stderr, "ERROR: %s: Invalid param\n", __func__);
     return -1;
   }
 
-  if( (fd = open(ISP_INFO, O_RDONLY)) <= 0){
+  if( (fd = open(ISP_INFO, O_RDONLY)) < 0){
     fprintf(stderr, "ERROR: %s: open failed\n", __func__);
     return -1;
   }
 
-  bytes_to_read = sizeof(buf);
+  bytes_to_read = (int)sizeof(buf) - 1;
   bytes_in_buf = 0;
+  buf[0] = '\0';
   while( ( bytes_read = read(fd, &buf[bytes_in_buf], bytes_to_read) ) > 0 || bytes_in_buf > 0) {
     if(bytes_read > 0) bytes_in_buf += bytes_read;
+    buf[bytes_in_buf] = '\0';
     if(strncmp(buf, EXPOSURE, sizeof(EXPOSURE)-1) == 0){
       *exposure = atoi(&buf[sizeof(EXPOSURE)-1]);
       ret++;
@@ -280,9 +292,9 @@ int readIspInfo(unsigned int *exposure, unsigned int *iridix, unsigned int *colo
       close(fd);
       return ret;
     }
-    memcpy(buf, &buf[i+1], bytes_in_buf - i - 1);
-    bytes_to_read = i+1;
-    bytes_in_buf = bytes_in_buf - bytes_to_read;
+    memmove(buf, &buf[i+1], bytes_in_buf - i - 1);
+    bytes_in_buf = bytes_in_buf - (i + 1);
+    bytes_to_read = ((int)sizeof(buf) - 1) - bytes_in_buf;
   }
   close(fd);
   return ret;
@@ -298,10 +310,10 @@ typedef enum {
 
 int software_method(void)
 {
-  int last_exposure = 0;
+  unsigned int last_exposure = 0;
   int eq2_wait_count = 0;
   int eq3_wait_count = 0; 
-  int exposure, iridix, colortemp;
+  unsigned int exposure, iridix, colortemp;
   
   if(verbose){
     printf("Starting software method using \n");
@@ -320,12 +332,11 @@ int software_method(void)
   updateNightMode();
 
   while(1){
-    double exp_diff;
     sleep(1);
     if(readIspInfo(&exposure, &iridix, &colortemp) == 3){
-      if(verbose >= 2) printf("(%d, %d, %d)\n", exposure, iridix, colortemp);
+      if(verbose >= 2) printf("(%u, %u, %u)\n", exposure, iridix, colortemp);
       // Jitter equation
-      if( (int)((fabs((double)exposure - (double)last_exposure)/(double)exposure)*100.0 - (double) jitter_percent) > 0  ){
+      if( exposure > 0 && (int)((fabs((double)exposure - (double)last_exposure)/(double)exposure)*100.0 - (double) jitter_percent) > 0  ){
         eq2_wait_count = 0;
         eq3_wait_count = 0;
         last_exposure = exposure;

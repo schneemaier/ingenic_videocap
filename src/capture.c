@@ -9,7 +9,6 @@ IMP - Ingenic Multimedia Platform
 
 */
 
-extern sig_atomic_t sigint_received;
 extern snd_pcm_t *pcm_handle;
 extern pthread_mutex_t frame_generator_mutex; 
 
@@ -31,6 +30,7 @@ int initialize_sensor(IMPSensorInfo *sensor_info)
   int ret;
   char sensor_name_buffer[SENSOR_NAME_MAX_LENGTH];
   char *sensor_name;
+  size_t len;
   FILE *sensor_info_proc_file;
   
   log_info("Initializing sensor");
@@ -38,18 +38,26 @@ int initialize_sensor(IMPSensorInfo *sensor_info)
   // Read sensor from /proc filesystem
   // The string will look like "sensor :jxf23\n" so need to parse it
   sensor_info_proc_file = fopen("/proc/jz/sinfo/info","r");
-
-  if( fgets(sensor_name_buffer, SENSOR_NAME_MAX_LENGTH, sensor_info_proc_file) == NULL) {
-    log_error("Error getting sensor name from /proc/jz/sinfo/info");
+  if (sensor_info_proc_file == NULL) {
+    log_error("Error opening /proc/jz/sinfo/info");
     return -1;
   }
+
+  if (fgets(sensor_name_buffer, SENSOR_NAME_MAX_LENGTH, sensor_info_proc_file) == NULL) {
+    log_error("Error getting sensor name from /proc/jz/sinfo/info");
+    fclose(sensor_info_proc_file);
+    return -1;
+  }
+  fclose(sensor_info_proc_file);
 
   // Pointer to first occurance of the colon
   sensor_name = strstr(sensor_name_buffer, ":");
   if (sensor_name != NULL) {
     sensor_name = sensor_name + 1;
-    // Assume the last character is a newline and remove it
-    sensor_name[strlen(sensor_name)-1] = '\0';
+    len = strlen(sensor_name);
+    if (len > 0 && sensor_name[len - 1] == '\n') {
+      sensor_name[len - 1] = '\0';
+    }
   }
   else {
     log_error("Expecting sensor name read from /proc to have a colon.");
@@ -59,9 +67,9 @@ int initialize_sensor(IMPSensorInfo *sensor_info)
   log_info("Determined sensor name: %s", sensor_name);
 
   memset(sensor_info, 0, sizeof(IMPSensorInfo));
-	memcpy(sensor_info->name, sensor_name, strlen(sensor_name)+1);
-	sensor_info->cbus_type = SENSOR_CUBS_TYPE;
-	memcpy(sensor_info->i2c.type, sensor_name, strlen(sensor_name)+1);
+  snprintf(sensor_info->name, sizeof(sensor_info->name), "%s", sensor_name);
+  sensor_info->cbus_type = SENSOR_CUBS_TYPE;
+  snprintf(sensor_info->i2c.type, sizeof(sensor_info->i2c.type), "%s", sensor_name);
   sensor_info->i2c.addr = SENSOR_I2C_ADDR;
 
   log_info("IMPSensorInfo details: ");
@@ -177,8 +185,7 @@ int initialize_audio()
 
   // ALSA
   snd_pcm_hw_params_t *pcm_hw_params;
-  snd_pcm_uframes_t pcm_frames;
-  int sample_rate, audio_channels;
+  unsigned int sample_rate, audio_channels;
 
 
 
@@ -250,6 +257,7 @@ int initialize_audio()
   ret = snd_pcm_open(&pcm_handle, "hw:0,0", SND_PCM_STREAM_PLAYBACK, 0);
   if(ret != 0) {
     log_error("Error opening ALSA PCM loopback device.");
+    pcm_handle = NULL;
     return -1;
   }
 
@@ -265,44 +273,25 @@ int initialize_audio()
 
 
   /* Set parameters */
-  if (ret = snd_pcm_hw_params_set_access(pcm_handle, pcm_hw_params, SND_PCM_ACCESS_RW_INTERLEAVED) < 0) {    
+  if ((ret = snd_pcm_hw_params_set_access(pcm_handle, pcm_hw_params, SND_PCM_ACCESS_RW_INTERLEAVED)) < 0) {    
     log_error("ERROR: Can't set interleaved mode. %s\n", snd_strerror(ret));
   }
 
-  if (ret = snd_pcm_hw_params_set_format(pcm_handle, pcm_hw_params, SND_PCM_FORMAT_S16_LE) < 0)  {
+  if ((ret = snd_pcm_hw_params_set_format(pcm_handle, pcm_hw_params, SND_PCM_FORMAT_S16_LE)) < 0)  {
     log_error("ERROR: Can't set format. %s\n", snd_strerror(ret));
   }
 
-  if (ret = snd_pcm_hw_params_set_channels(pcm_handle, pcm_hw_params, audio_channels) < 0) {
+  if ((ret = snd_pcm_hw_params_set_channels(pcm_handle, pcm_hw_params, audio_channels)) < 0) {
     log_error("ERROR: Can't set channels number. %s\n", snd_strerror(ret));
   }
 
-  if (ret = snd_pcm_hw_params_set_rate_near(pcm_handle, pcm_hw_params, &sample_rate, 0) < 0) {    
+  if ((ret = snd_pcm_hw_params_set_rate_near(pcm_handle, pcm_hw_params, &sample_rate, 0)) < 0) {    
     log_error("ERROR: Can't set rate. %s\n", snd_strerror(ret));  
   }
 
 
-  // snd_pcm_uframes_t frames = 1920;
-
-  // if (ret = snd_pcm_hw_params_set_period_size(pcm_handle, pcm_hw_params, frames, 0) < 0) {
-  //   log_error("ERROR: Can't set period size. %s\n", snd_strerror(ret));
-  // }
-
-
-
-  /* Set number of periods. Periods used to be called fragments. */ 
-  // if (ret = snd_pcm_hw_params_set_periods(pcm_handle, pcm_hw_params, 2, 0) < 0) {
-  //   log_error("ERROR: Can't set periods. %s\n", snd_strerror(ret));
-  // }
-
-  // /* Set buffer size (in frames). The resulting latency is given by */
-  // /* latency = periodsize * periods / (rate * bytes_per_frame)     */
-  // if (ret = snd_pcm_hw_params_set_buffer_size(pcm_handle, pcm_hw_params, 960 * 2) < 0) {
-  //   log_error("ERROR: Can't set buffer size. %s\n", snd_strerror(ret));  
-  // }
-
   /* Write parameters */
-  if (ret = snd_pcm_hw_params(pcm_handle, pcm_hw_params) < 0) {    
+  if ((ret = snd_pcm_hw_params(pcm_handle, pcm_hw_params)) < 0) {    
     log_error("ERROR: Can't set hardware parameters. %s\n", snd_strerror(ret));
   }
 
@@ -312,10 +301,10 @@ int initialize_audio()
   log_info("PCM state: %s", snd_pcm_state_name(snd_pcm_state(pcm_handle)));
 
   snd_pcm_hw_params_get_channels(pcm_hw_params, &audio_channels);
-  log_info("PCM channels: %d", audio_channels);
+  log_info("PCM channels: %u", audio_channels);
 
   snd_pcm_hw_params_get_rate(pcm_hw_params, &sample_rate, 0);
-  log_info("PCM sample rate: %d bps", sample_rate);
+  log_info("PCM sample rate: %u bps", sample_rate);
 
 
   log_info("Audio initialization complete");
@@ -350,13 +339,10 @@ int create_encoding_group(int group_id)
 
 int setup_encoding_engine(FrameSource* frame_source, EncoderSetting *encoder_setting)
 {
-  int i, ret;
+  int ret;
   IMPEncoderAttr *enc_attr;
   IMPEncoderRcAttr *rc_attr;
-  IMPFSChnAttr *imp_chn_attr_tmp;
   IMPEncoderCHNAttr channel_attr;
-
-  // imp_chn_attr_tmp = &chn[i].fs_chn_attr;
 
   memset(&channel_attr, 0, sizeof(IMPEncoderCHNAttr));
   enc_attr = &channel_attr.encAttr;
@@ -394,10 +380,6 @@ int setup_encoding_engine(FrameSource* frame_source, EncoderSetting *encoder_set
   rc_attr->attrH264Vbr.maxGop = encoder_setting->max_group_of_pictures;
   rc_attr->attrH264Vbr.maxQp = encoder_setting->max_qp;
   rc_attr->attrH264Vbr.minQp = encoder_setting->min_qp;
-  
-  // rc_attr->attrH264Vbr.staticTime = stream_settings->statistics_interval;
-  // rc_attr->attrH264Vbr.maxBitRate = stream_settings->max_bitrate;
-  // rc_attr->attrH264Vbr.changePos = stream_settings->change_pos;
 
   rc_attr->attrH264Vbr.staticTime = 1;
   rc_attr->attrH264Vbr.maxBitRate = 500;
@@ -535,18 +517,27 @@ void print_stream_settings(StreamSettings *stream_settings)
 
 
 
-int initialize_osd(int osdLoc)
+int initialize_osd(CameraConfig *camera_config)
 {
   int ret = 0;
   int osdGroupNumber = 0;
-  IMPOSDGrpRgnAttr grAttrFont;
+  int osdLoc = camera_config->timestamp_location;
+  int frameWidth = SENSOR_WIDTH;
+  int frameHeight = SENSOR_HEIGHT;
+  int osdWidth = 20 * OSD_REGION_WIDTH;
 
+  if (camera_config->num_framesources > 0 &&
+      camera_config->frame_sources[0].pic_width > 0 &&
+      camera_config->frame_sources[0].pic_height > 0) {
+    frameWidth = camera_config->frame_sources[0].pic_width;
+    frameHeight = camera_config->frame_sources[0].pic_height;
+  }
   
   // From https://github.com/geekman/t20-rtspd/issues/5 for the 64MB version
   // IMP_OSD_SetPoolSize(0x64000);
   // IMP_Encoder_SetPoolSize(0x100000);
 
-  log_info("Initializing on screen display");
+  log_info("Initializing on screen display (%dx%d)", frameWidth, frameHeight);
 
   osdRegion = IMP_OSD_CreateRgn(NULL);
   if (osdRegion < 0 ) {
@@ -565,27 +556,27 @@ int initialize_osd(int osdLoc)
   rAttrFont.type = OSD_REG_PIC;
   switch(osdLoc) {
     case 1: //top right
-      rAttrFont.rect.p1.x = SENSOR_WIDTH - 10;
-      rAttrFont.rect.p0.x = rAttrFont.rect.p1.x - 20 * OSD_REGION_WIDTH + 1;
+      rAttrFont.rect.p1.x = frameWidth - 10;
+      rAttrFont.rect.p0.x = rAttrFont.rect.p1.x - osdWidth + 1;
       rAttrFont.rect.p0.y = 10;
       rAttrFont.rect.p1.y = rAttrFont.rect.p0.y + OSD_REGION_HEIGHT - 1;
       break;
     case 2: //bottom left
       rAttrFont.rect.p0.x = 10;
-      rAttrFont.rect.p1.x = rAttrFont.rect.p0.x + 20 * OSD_REGION_WIDTH - 1;
-      rAttrFont.rect.p1.y = SENSOR_HEIGHT - 10;
+      rAttrFont.rect.p1.x = rAttrFont.rect.p0.x + osdWidth - 1;
+      rAttrFont.rect.p1.y = frameHeight - 10;
       rAttrFont.rect.p0.y = rAttrFont.rect.p1.y - OSD_REGION_HEIGHT + 1;
       break;
     case 3: //bottom right
-      rAttrFont.rect.p1.x = SENSOR_WIDTH - 10;
-      rAttrFont.rect.p0.x = rAttrFont.rect.p1.x - 20 * OSD_REGION_WIDTH + 1;
-      rAttrFont.rect.p1.y = SENSOR_HEIGHT - 10;
+      rAttrFont.rect.p1.x = frameWidth - 10;
+      rAttrFont.rect.p0.x = rAttrFont.rect.p1.x - osdWidth + 1;
+      rAttrFont.rect.p1.y = frameHeight - 10;
       rAttrFont.rect.p0.y = rAttrFont.rect.p1.y - OSD_REGION_HEIGHT + 1;
       break;
     default: //top left
       rAttrFont.rect.p0.x = 10;
       rAttrFont.rect.p0.y = 10;
-      rAttrFont.rect.p1.x = rAttrFont.rect.p0.x + 20 * OSD_REGION_WIDTH - 1;   //p0 is start，and p1 well be epual p0+width(or heigth)-1
+      rAttrFont.rect.p1.x = rAttrFont.rect.p0.x + osdWidth - 1;   //p0 is start, and p1 is p0+width(or height)-1
       rAttrFont.rect.p1.y = rAttrFont.rect.p0.y + OSD_REGION_HEIGHT - 1;
       break;
   }
@@ -598,29 +589,13 @@ int initialize_osd(int osdLoc)
     return -1;
   }
 
-
-  // if (IMP_OSD_GetGrpRgnAttr(osdRegion, osdGroupNumber, &grAttrFont) < 0) {
-  //   log_error("IMP_OSD_GetGrpRgnAttr failed");
-  //   return -1;
-  // }
-  // memset(&grAttrFont, 0, sizeof(IMPOSDGrpRgnAttr));
-  // grAttrFont.show = 0;
-
-  // // Disable Font global alpha, only use pixel alpha.
-  // grAttrFont.gAlphaEn = 1;
-  // grAttrFont.fgAlhpa = 0xff;
-  // grAttrFont.layer = 3;
-  // if (IMP_OSD_SetGrpRgnAttr(osdRegion, osdGroupNumber, &grAttrFont) < 0) {
-  //   log_error("IMP_OSD_SetGrpRgnAttr failed");
-  //   return -1;
-  // }
-
   ret = IMP_OSD_Start(osdGroupNumber);
   if (ret < 0) {
     log_error("IMP_OSD_Start failed");
     return -1;
   }
 
+  return 0;
 }
 
 // This is the entrypoint for the timestamp OSD thread
@@ -641,7 +616,10 @@ void *timestamp_osd_entry_start(void *timestamp_osd_thread_params)
 
   IMPOSDRgnAttrData rAttrData;
 
-  initialize_osd(camera_config->timestamp_location);
+  if (initialize_osd(camera_config) < 0) {
+    log_error("Failed to initialize OSD.");
+    return NULL;
+  }
 
   int groupNumber = 0;
 
@@ -650,9 +628,10 @@ void *timestamp_osd_entry_start(void *timestamp_osd_thread_params)
     return NULL;
   }
   
-  char* DateFormat = "%Y-%m-%d %H:%M:%S";
+  /* bgramapinfo.h only contains digits, '-', ' ', and ':' (19 chars fits in 20-char OSD buffer) */
+  const char* DateFormat = "%Y-%m-%d %H:%M:%S";
   if (camera_config->timestamp_24h <= 0) {
-    DateFormat = "%Y-%m-%d %I:%M:%S %p";
+    DateFormat = "%Y-%m-%d %I:%M:%S";
   }
 
   ret = IMP_OSD_ShowRgn(osdRegion, groupNumber, 1);
@@ -661,48 +640,40 @@ void *timestamp_osd_entry_start(void *timestamp_osd_thread_params)
     return NULL;
   }
 
-  timeStampData = malloc(20 * OSD_REGION_HEIGHT * OSD_REGION_WIDTH * 4);
+  timeStampData = calloc(20 * OSD_REGION_HEIGHT * OSD_REGION_WIDTH, sizeof(uint32_t));
+  if (timeStampData == NULL) {
+    log_error("Failed to allocate timeStampData buffer");
+    return NULL;
+  }
 
-  memset(DateStrPrev, 0, 40);
+  memset(DateStrPrev, 0, sizeof(DateStrPrev));
   while(!sigint_received) {
       int penpos_t = 0;
-      int fontadv = 0;
+      int fontadv = gBgramap[0].width;
       int changed = 0;
+
+      check_log_rotate();
 
       time(&currTime);
       currDate = localtime(&currTime);
-      memset(DateStr, 0, 40);
-      // strftime(DateStr, 40, "%Y-%m-%d %H:%M:%S", currDate);
-      strftime(DateStr, 40, DateFormat, currDate);
+      memset(DateStr, 0, sizeof(DateStr));
+      strftime(DateStr, sizeof(DateStr), DateFormat, currDate);
       for (i = 0; i < 20; i++) {
-        // currently all characters have the same width
-        penpos_t += gBgramap[0].width;
         // Data only needs update if changed
         if (DateStr[i] != DateStrPrev[i]) {
-          // currently all characters have the same width
-          fontadv = gBgramap[0].width;
           switch(DateStr[i]) {
             case '0' ... '9':
               dateData = (void *)gBgramap[DateStr[i] - '0'].pdata;
-              //fontadv = gBgramap[DateStr[i] - '0'].width;
-              //penpos_t += gBgramap[DateStr[i] - '0'].width;
               break;
             case '-':
               dateData = (void *)gBgramap[10].pdata;
-              //fontadv = gBgramap[10].width;
-              //penpos_t += gBgramap[10].width;
-              break;
-            case ' ':
-              dateData = (void *)gBgramap[11].pdata;
-              //fontadv = gBgramap[11].width;
-              //penpos_t += gBgramap[11].width;
               break;
             case ':':
               dateData = (void *)gBgramap[12].pdata;
-              //fontadv = gBgramap[12].width;
-              //penpos_t += gBgramap[12].width;
               break;
+            case ' ':
             default:
+              dateData = (void *)gBgramap[11].pdata;
               break;
           }
 
@@ -712,20 +683,14 @@ void *timestamp_osd_entry_start(void *timestamp_osd_thread_params)
           }
           changed = 1;
         }
-        //else
-        //{
-        //  // currently all characters have the same width
-        //  penpos_t += gBgramap[0].width;
-        //}
+        penpos_t += fontadv;
         DateStrPrev[i] = DateStr[i];
       }
       // Only update osdRegion if changed
       if (changed != 0) {
         rAttrData.picData.pData = timeStampData;
         IMP_OSD_UpdateRgnAttrData(osdRegion, &rAttrData);
-        // log_info("Updated osdRegion to: %s", DateStr);
       }
-      // sleep(1)  will occasionally skip a second on the OSD
       sleep(1);
   }
 
@@ -762,6 +727,12 @@ void *audio_thread_entry_start(void *audio_thread_params)
       pthread_exit(NULL);
     }
 
+    if ((size_t)audio_frame.len > sizeof(pcm_audio_data)) {
+      log_error("Audio frame length %d exceeds buffer size %zu", audio_frame.len, sizeof(pcm_audio_data));
+      IMP_AI_ReleaseFrame(audio_device_id, audio_channel_id, &audio_frame);
+      continue;
+    }
+
     num_samples = audio_frame.len / sizeof(short);
 
     memcpy(pcm_audio_data, (void *)audio_frame.virAddr, audio_frame.len );
@@ -784,6 +755,8 @@ void *audio_thread_entry_start(void *audio_thread_params)
     }
 
   }
+
+  return NULL;
 }
 
 
@@ -887,19 +860,25 @@ void *night_vision_entry_start(void *night_vision_thread_params)
   IMPISPSceneMode ispSceneMode = IMPISP_SCENE_MODE_AUTO;
   IMPISPColorfxMode ispColorMode = IMPISP_COLORFX_MODE_AUTO;
 
-  bool NIGHT_VISION_ENABLED = 0;
-  bool NIGHT_VISION_PREVIOUS_STATE = 0;
+  bool NIGHT_VISION_ENABLED = false;
+  bool NIGHT_VISION_PREVIOUS_STATE = false;
 
   while(!sigint_received) {
     int ret;
+    int nv_val = 0;
+    check_log_rotate();
+
     // Save previous state
     NIGHT_VISION_PREVIOUS_STATE = NIGHT_VISION_ENABLED;
     // Read State file if it exists. Otherwise don't do anything.
-    if( access( NIGHT_VISION_FILE, F_OK ) == 0 ) {
-      char buffer[NIGHT_VISION_FILE_BUFFER_SIZE];
+    if (access(NIGHT_VISION_FILE, F_OK) == 0) {
       FILE *file = fopen(NIGHT_VISION_FILE, "r");
-      fscanf(file, "%d", &NIGHT_VISION_ENABLED);
-      fclose(file);
+      if (file != NULL) {
+        if (fscanf(file, "%d", &nv_val) == 1) {
+          NIGHT_VISION_ENABLED = (nv_val != 0);
+        }
+        fclose(file);
+      }
     }
     // Check if state has changed
     if (NIGHT_VISION_PREVIOUS_STATE != NIGHT_VISION_ENABLED) {
@@ -933,13 +912,14 @@ void *night_vision_entry_start(void *night_vision_thread_params)
 
     sleep(1);
   }
+
+  return NULL;
 }
 
 
 // This is the entrypoint for the threads
 void *produce_frames(void *encoder_thread_params_ptr)
 {
-  int ret, i;
   EncoderThreadParams *encoder_thread_params = encoder_thread_params_ptr;
 
   // Unpack the EncoderThreadParams
@@ -949,6 +929,7 @@ void *produce_frames(void *encoder_thread_params_ptr)
 
   output_v4l2_frames(encoder);
 
+  return NULL;
 }
 
 int output_v4l2_frames(EncoderSetting *encoder_setting)
@@ -956,7 +937,7 @@ int output_v4l2_frames(EncoderSetting *encoder_setting)
   int ret;
   int stream_packets;
   int i;
-  int total;
+  size_t total;
   char *v4l2_device_path = encoder_setting->v4l2_device_path;
   int video_width = encoder_setting->pic_width;
   int video_height = encoder_setting->pic_height;
@@ -965,31 +946,12 @@ int output_v4l2_frames(EncoderSetting *encoder_setting)
   float current_fps = 0;
   float elapsed_seconds = 0;
   struct timeval tval_before, tval_after, tval_result;
-  float delay_in_seconds = 0;
-  float adjusted_delay_in_seconds = 0;
 
-
-  struct v4l2_capability vid_caps;
   struct v4l2_format vid_format;
-
   IMPEncoderStream stream;
 
-  uint8_t *stream_chunk;
-  uint8_t *temp_chunk;
-
-
-  // h264 NAL unit stuff
-
-  // h264_stream_t *h = h264_new();
-  // int nal_start, nal_end;
-  // uint8_t* buf;
-  // int len;
-
-
-
-
-  delay_in_seconds = (1.0 * encoder_setting->frame_rate_denominator) / encoder_setting->frame_rate_numerator;
-  log_info("Delay in seconds: %f", delay_in_seconds);
+  uint8_t *frame_buf = NULL;
+  size_t frame_buf_cap = 0;
 
   log_info("Opening V4L2 device: %s ", v4l2_device_path);
   int v4l2_fd = open(v4l2_device_path, O_WRONLY, 0777);
@@ -998,9 +960,6 @@ int output_v4l2_frames(EncoderSetting *encoder_setting)
     log_error("Failed to open V4L2 device: %s", v4l2_device_path);
     return -1;
   }
-
-
-  // ret = ioctl(v4l2_fd, VIDIOC_QUERYCAP, &vid_caps);
 
   memset(&vid_format, 0, sizeof(vid_format));
   vid_format.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
@@ -1012,7 +971,7 @@ int output_v4l2_frames(EncoderSetting *encoder_setting)
     vid_format.fmt.pix.sizeimage = 0;
     vid_format.fmt.pix.field = V4L2_FIELD_NONE;
     vid_format.fmt.pix.bytesperline = 0;
-    vid_format.fmt.pix.colorspace = V4L2_PIX_FMT_YUV420;
+    vid_format.fmt.pix.colorspace = V4L2_COLORSPACE_SRGB;
   }
   else if(strcmp(encoder_setting->payload_type, "PT_JPEG") == 0) {
     vid_format.fmt.pix.pixelformat = V4L2_PIX_FMT_JPEG;
@@ -1024,6 +983,7 @@ int output_v4l2_frames(EncoderSetting *encoder_setting)
   }
   else {
     log_error("Unknown payload type: %s", encoder_setting->payload_type);
+    close(v4l2_fd);
     return -1;
   }
 
@@ -1031,24 +991,23 @@ int output_v4l2_frames(EncoderSetting *encoder_setting)
   ret = ioctl(v4l2_fd, VIDIOC_S_FMT, &vid_format);
   if (ret < 0) {
     log_error("Unable to set V4L2 device video format: %d", ret);
+    close(v4l2_fd);
     return -1;
   }
 
-  ret = ioctl(v4l2_fd, VIDIOC_STREAMON, &vid_format);
+  ret = ioctl(v4l2_fd, VIDIOC_STREAMON, &vid_format.type);
   if (ret < 0) {
     log_error("Unable to perform VIDIOC_STREAMON: %d", ret);
+    close(v4l2_fd);
     return -1;
   }
 
   log_info("V4L2 device opened and setup complete: VIDIOC_STREAMON");
-  
-
-  log_info("Sleeping 2 seconds before starting to send frames...");
-
 
   ret = IMP_Encoder_StartRecvPic(encoder_setting->channel);
   if (ret < 0) {
     log_error("IMP_Encoder_StartRecvPic(%d) failed.", encoder_setting->channel);
+    close(v4l2_fd);
     return -1;
   }
 
@@ -1057,44 +1016,21 @@ int output_v4l2_frames(EncoderSetting *encoder_setting)
   frames_written = 0;
   gettimeofday(&tval_before, NULL);
 
-
-  // int samples_file;
-  // samples_file = fopen("/tmp/samples.pcm", "w");
-
-  clock_t start, end;
-  double cpu_time_used;
-
-
   while(!sigint_received) {
-    start = clock();
-
     // Video Frames
     if (frames_written == 200) {
       gettimeofday(&tval_after, NULL);
       timersub(&tval_after, &tval_before, &tval_result);
 
-      elapsed_seconds =  (long int)tval_result.tv_sec + ((long int)tval_result.tv_usec / 1000000);
-
-      current_fps = 200 / elapsed_seconds;
-      log_info("Current FPS: %.2f / Channel %d", current_fps, encoder_setting->channel);
-
-      // if (strcmp(v4l2_device_path, "/dev/video3") == 0) {
-      //   log_info("Obtained %d 16-bit samples from this specific audio frame", num_samples);
-      // }
-
-      // IMPEncoderCHNStat encoder_status;
-
-      // IMP_Encoder_Query(encoder_setting->channel, &encoder_status);
-
-      // log_info("Registered: %u", encoder_status.registered);
-      // log_info("Work done (0 is running, 1 is not running): %u", encoder_status.work_done);
-      // log_info("Number of images to be encoded: %u", encoder_status.leftPics);
-      // log_info("Number of bytes remaining in the stream buffer: %u", encoder_status.leftStreamBytes);
+      elapsed_seconds = (float)tval_result.tv_sec + ((float)tval_result.tv_usec / 1000000.0f);
+      if (elapsed_seconds > 0.0f) {
+        current_fps = 200.0f / elapsed_seconds;
+        log_info("Current FPS: %.2f / Channel %d", current_fps, encoder_setting->channel);
+      }
 
       frames_written = 0;
       gettimeofday(&tval_before, NULL);
     }
-
 
     ret = IMP_Encoder_PollingStream(encoder_setting->channel, 1000);
     if (ret < 0) {
@@ -1102,49 +1038,65 @@ int output_v4l2_frames(EncoderSetting *encoder_setting)
       continue;
     }
 
-
-    // Get H264 Stream on channel and enable a blocking call
+    // Get H264/JPEG Stream on channel and enable a blocking call
     ret = IMP_Encoder_GetStream(encoder_setting->channel, &stream, 1);
     if (ret < 0) {
       log_error("IMP_Encoder_GetStream() failed");
-      return -1;
+      break;
     }
 
     stream_packets = stream.packCount;
+    if (stream_packets > 0) {
+      int contiguous = 1;
+      total = 0;
+      for (i = 0; i < stream_packets; i++) {
+        if (i > 0 && stream.pack[i].virAddr != stream.pack[i - 1].virAddr + stream.pack[i - 1].length) {
+          contiguous = 0;
+        }
+        total += stream.pack[i].length;
+      }
 
-
-    // Sum up the size of all the packs so we know the total size
-    // of the frames we are sending
-    total = 0;
-    for (i = 0; i < stream_packets; i++) {
-      total = total + stream.pack[i].length;
+      if (total > 0) {
+        if (contiguous) {
+          ret = write(v4l2_fd, (void *)stream.pack[0].virAddr, total);
+        } else {
+          /* Handle IMP circular ring buffer wrap by assembling packs into a contiguous buffer */
+          if (total > frame_buf_cap) {
+            uint8_t *new_buf = realloc(frame_buf, total);
+            if (new_buf != NULL) {
+              frame_buf = new_buf;
+              frame_buf_cap = total;
+            }
+          }
+          if (frame_buf != NULL && total <= frame_buf_cap) {
+            size_t offset = 0;
+            for (i = 0; i < stream_packets; i++) {
+              memcpy(frame_buf + offset, (void *)stream.pack[i].virAddr, stream.pack[i].length);
+              offset += stream.pack[i].length;
+            }
+            ret = write(v4l2_fd, frame_buf, total);
+          } else {
+            log_error("Failed to allocate %zu bytes for wrapped frame buffer", total);
+          }
+        }
+      }
+      frames_written++;
     }
 
-    // Write out to the V4L2 device (for example /dev/video0)
-    // The stream packs are contiguous so we can just use the first
-    // pack's address
-    ret = write(v4l2_fd, (void *)stream.pack[0].virAddr, total);
-
     IMP_Encoder_ReleaseStream(encoder_setting->channel, &stream);
-
-    frames_written = frames_written + 1;
-
-    end = clock();
-    cpu_time_used = ((double) (end - start)) / CLOCKS_PER_SEC;
-
-    adjusted_delay_in_seconds = delay_in_seconds - cpu_time_used;
-    usleep(1000 * 1000 * delay_in_seconds);
-
   }
 
+  free(frame_buf);
 
   ret = IMP_Encoder_StopRecvPic(encoder_setting->channel);
   if (ret < 0) {
     log_error("IMP_Encoder_StopRecvPic(%d) failed", encoder_setting->channel);
+    close(v4l2_fd);
     return -1;
   }
 
-
+  close(v4l2_fd);
+  return 0;
 }
 
 int sensor_cleanup(IMPSensorInfo *sensor_info)

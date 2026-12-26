@@ -1,6 +1,7 @@
-#include<stdio.h>
+#include <stdio.h>
 #include <unistd.h>
 #include <stdlib.h>
+#include <getopt.h>
 #include <sys/ioctl.h>
 
 #include <sys/stat.h>
@@ -55,7 +56,13 @@ typedef struct  {
 
 void sendCommand(int cmd, void *buffer) {
     int fd = open("/dev/motor", O_WRONLY);
-    ioctl(fd, cmd, buffer);
+    if (fd < 0) {
+        perror("Failed to open /dev/motor");
+        return;
+    }
+    if (ioctl(fd, cmd, buffer) < 0) {
+        perror("ioctl /dev/motor failed");
+    }
     close(fd);
 }
 

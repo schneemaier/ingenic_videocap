@@ -6,12 +6,16 @@
 #include "configparser.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <pthread.h>
 #include <signal.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/ioctl.h>
+#include <sys/time.h>
 #include <time.h>
 //#include <sqlite3.h>
 
@@ -58,8 +62,12 @@
 #define NIGHT_VISION_FILE    "/tmp/night_vision_enabled"
 
 #define LOG_ROTATE_SIGNAL	SIGUSR1
-#define DEFAULT_LOGFILE 	"/tmp/videocapture.log"
+#define DEFAULT_LOGFILE 	"/var/log/videocapture.log"
 
+extern volatile sig_atomic_t sigint_received;
+extern volatile sig_atomic_t log_rotate_requested;
+
+void check_log_rotate(void);
 int initialize_sensor(IMPSensorInfo *sensor_info);
 int initialize_audio();
 int configure_video_tuning_parameters(CameraConfig *camera_config);
