@@ -181,8 +181,8 @@ int configure_video_tuning_parameters(CameraConfig *camera_config)
 
 static int audio_ai_enabled = 0;
 static int audio_chn_enabled = 0;
-static int audio_hpf_enabled = 0;
 static int audio_sw_agc_enabled = 0;
+static float audio_manual_gain = 1.0f;
 
 int audio_cleanup(void)
 {
@@ -190,14 +190,11 @@ int audio_cleanup(void)
   int audio_channel_id = 0;
 
   audio_sw_agc_enabled = 0;
+  audio_manual_gain = 1.0f;
   if (pcm_handle != NULL) {
     snd_pcm_drop(pcm_handle);
     snd_pcm_close(pcm_handle);
     pcm_handle = NULL;
-  }
-  if (audio_hpf_enabled) {
-    IMP_AI_DisableHpf();
-    audio_hpf_enabled = 0;
   }
   if (audio_chn_enabled) {
     IMP_AI_DisableChn(device_id, audio_channel_id);
@@ -277,30 +274,34 @@ int initialize_audio(int audio_gain)
   audio_chn_enabled = 1;
 
   /*
-   * Configure hardware mic PGA gain (0..31), software volume (-30..120,
-   * 60=0dB, 120=+30dB), and optional software RMS AGC in audio_thread:
-   *   audio_gain < 0    : Auto mode (hw_gain=31, sw_vol=90/+15dB + SW AGC)
-   *   audio_gain == 0   : Muted
-   *   audio_gain 1..100 : Manual scale (hw_gain 20..31, sw_vol 70..120)
+   * Configure hardware mic PGA gain (0..31, where 12=0dB on top of the T10/T20
+   * codec's fixed +20dB analog BST) and keep libimp sw_vol at 60 (0dB unity):
+   *   - libimp never applies HPF on audio input, so sw_vol > 60 or hw_gain > 22
+   *     amplifies the ADC's positive DC offset straight into +32767 clipping.
+   *   - Instead we keep hw_gain in the clean unrailed range (10..20), keep
+   *     libimp sw_vol=60, strip DC offset first in audio_thread_entry_start(),
+   *     and then apply clean digital gain or RMS AGC on the centered waveform.
    *
-   * Note: Ingenic libimp's built-in WebRTC NS + AGC (kAgcModeAdaptiveDigital
-   * with hardcoded inMicLevel=127) runs before Audio_Set_Volume and crushes
-   * the low-sensitivity Wyze Cam v2 electret mic into near silence, so we
-   * keep only HPF in libimp and apply clean RMS AGC in userspace.
+   *   audio_gain < 0    : Auto mode (hw_gain=16/+6dB PGA, libimp 0dB, SW RMS AGC)
+   *   audio_gain == 0   : Muted
+   *   audio_gain 1..100 : Manual (hw_gain 10..20, userspace digital 0..+20dB)
    */
   if (audio_gain < 0) {
     audio_sw_agc_enabled = 1;
-    hw_gain = 31;
-    sw_vol = 90;
+    audio_manual_gain = 1.0f;
+    hw_gain = 16;
+    sw_vol = 60;
   } else {
     audio_sw_agc_enabled = 0;
     if (audio_gain > 100) audio_gain = 100;
     if (audio_gain == 0) {
+      audio_manual_gain = 0.0f;
       hw_gain = 0;
       sw_vol = -30;
     } else {
-      hw_gain = 20 + (audio_gain * 11) / 100;
-      sw_vol = 70 + (audio_gain * 50) / 100;
+      hw_gain = 10 + (audio_gain * 10) / 100;
+      sw_vol = 60;
+      audio_manual_gain = powf(10.0f, (float)audio_gain / 100.0f);
     }
   }
 
@@ -313,16 +314,9 @@ int initialize_audio(int audio_gain)
   IMP_AI_GetGain(device_id, audio_channel_id, &actual_gain);
   IMP_AI_GetVol(device_id, audio_channel_id, &actual_vol);
 
-  log_info("Audio level: mode=%s, hw_gain=%d/31 (actual=%d), sw_vol=%d/120 (actual=%d)",
+  log_info("Audio level: mode=%s, hw_gain=%d/31 (actual=%d), sw_vol=%d/120 (actual=%d), digital_gain=%.2fx",
            audio_sw_agc_enabled ? "auto(SW-AGC)" : "manual",
-           hw_gain, actual_gain, sw_vol, actual_vol);
-
-  /* High-pass filter removes low-frequency hum / DC rumble without attenuating speech */
-  if (IMP_AI_EnableHpf(&audio_settings) == 0) {
-    audio_hpf_enabled = 1;
-  } else {
-    log_warn("IMP_AI_EnableHpf failed; continuing without HPF");
-  }
+           hw_gain, actual_gain, sw_vol, actual_vol, audio_manual_gain);
 
   /* Open explicit ALSA loopback playback substream 0 (paired with capture hw:0,1,0) */
   ret = snd_pcm_open(&pcm_handle, "hw:0,0,0", SND_PCM_STREAM_PLAYBACK, 0);
@@ -767,7 +761,11 @@ void *audio_thread_entry_start(void *audio_thread_params)
   IMPAudioFrame audio_frame;
   int num_samples;
   short pcm_audio_data[1920 * 2];
-  float agc_gain = 2.0f;
+  float work_buf[1920 * 2];
+  float dc_prev_x = 0.0f;
+  float dc_prev_y = 0.0f;
+  int dc_initialized = 0;
+  float agc_gain = 4.0f;
 
   (void)audio_thread_params;
 
@@ -802,55 +800,81 @@ void *audio_thread_entry_start(void *audio_thread_params)
       log_error("Error releasing audio frame: %d", ret);
     }
 
-    /* Clean software RMS AGC with fast peak-limiting and click-free gain ramp */
-    if (audio_sw_agc_enabled && num_samples > 0) {
-      const float target_rms = 6000.0f;
-      const float noise_floor = 120.0f;
-      const float min_gain = 0.25f;
-      const float max_gain = 8.0f;
-      const float peak_limit = 28000.0f;
+    if (num_samples > 0) {
+      /*
+       * Stage 1: 1st-order DC-blocking high-pass filter (~20 Hz @ 16 kHz)
+       * Removes the T20 analog ADC DC bias before any digital gain or AGC.
+       */
+      const float r = 0.992f;
       double sum_sq = 0.0;
-      int peak = 0;
-      float prev_gain = agc_gain;
-      float desired_gain;
-      float alpha;
+      float peak = 0.0f;
+
+      if (!dc_initialized) {
+        dc_prev_x = (float)pcm_audio_data[0];
+        dc_prev_y = 0.0f;
+        dc_initialized = 1;
+      }
 
       for (int i = 0; i < num_samples; i++) {
-        int s = pcm_audio_data[i];
-        int a = s < 0 ? -s : s;
+        float x = (float)pcm_audio_data[i];
+        float y = x - dc_prev_x + r * dc_prev_y;
+        dc_prev_x = x;
+        dc_prev_y = y;
+        work_buf[i] = y;
+        float a = y < 0.0f ? -y : y;
         if (a > peak) peak = a;
-        sum_sq += (double)s * (double)s;
+        sum_sq += (double)y * (double)y;
       }
 
-      float rms = sqrtf((float)(sum_sq / (double)num_samples));
-      if (rms > noise_floor) {
-        desired_gain = target_rms / rms;
-        if (desired_gain > max_gain) desired_gain = max_gain;
-        if (desired_gain < min_gain) desired_gain = min_gain;
-        if (peak > 0 && (float)peak * desired_gain > peak_limit) {
-          desired_gain = peak_limit / (float)peak;
+      /* Stage 2: Apply either clean RMS AGC (auto) or fixed manual digital gain */
+      if (audio_sw_agc_enabled) {
+        const float target_rms = 5500.0f;
+        const float noise_floor = 80.0f;
+        const float min_gain = 0.5f;
+        const float max_gain = 16.0f;
+        const float peak_limit = 26000.0f;
+        float prev_gain = agc_gain;
+        float desired_gain;
+        float alpha;
+
+        float rms = sqrtf((float)(sum_sq / (double)num_samples));
+        if (rms > noise_floor) {
+          desired_gain = target_rms / rms;
+          if (desired_gain > max_gain) desired_gain = max_gain;
           if (desired_gain < min_gain) desired_gain = min_gain;
+          if (peak > 0.0f && peak * desired_gain > peak_limit) {
+            desired_gain = peak_limit / peak;
+            if (desired_gain < min_gain) desired_gain = min_gain;
+          }
+          alpha = (desired_gain < agc_gain) ? 0.35f : 0.08f;
+          agc_gain += alpha * (desired_gain - agc_gain);
+        } else {
+          /* Gentle relaxation during silence so background hiss does not pump */
+          agc_gain += 0.02f * (4.0f - agc_gain);
         }
-        alpha = (desired_gain < agc_gain) ? 0.35f : 0.08f;
-        agc_gain += alpha * (desired_gain - agc_gain);
+
+        /* Immediate peak protection if current gain would clip this frame */
+        if (peak > 0.0f && peak * agc_gain > 31500.0f) {
+          agc_gain = 31500.0f / peak;
+        }
+
+        float step = (agc_gain - prev_gain) / (float)num_samples;
+        float g = prev_gain;
+        for (int i = 0; i < num_samples; i++) {
+          float val = work_buf[i] * g;
+          if (val > 32767.0f) val = 32767.0f;
+          else if (val < -32767.0f) val = -32767.0f;
+          pcm_audio_data[i] = (short)val;
+          g += step;
+        }
       } else {
-        /* Gentle relaxation during silence so background hiss does not pump */
-        agc_gain += 0.02f * (2.0f - agc_gain);
-      }
-
-      /* Immediate peak protection if current gain would clip this frame */
-      if (peak > 0 && (float)peak * agc_gain > 32000.0f) {
-        agc_gain = 32000.0f / (float)peak;
-      }
-
-      float step = (agc_gain - prev_gain) / (float)num_samples;
-      float g = prev_gain;
-      for (int i = 0; i < num_samples; i++) {
-        float val = (float)pcm_audio_data[i] * g;
-        if (val > 32767.0f) val = 32767.0f;
-        else if (val < -32768.0f) val = -32768.0f;
-        pcm_audio_data[i] = (short)val;
-        g += step;
+        float g = audio_manual_gain;
+        for (int i = 0; i < num_samples; i++) {
+          float val = work_buf[i] * g;
+          if (val > 32767.0f) val = 32767.0f;
+          else if (val < -32767.0f) val = -32767.0f;
+          pcm_audio_data[i] = (short)val;
+        }
       }
     }
 
