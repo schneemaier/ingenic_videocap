@@ -262,13 +262,16 @@ void print_general_settings(CameraConfig *camera_config)
                    "show_timestamp: %d\n"
                    "timestamp_24h: %d\n"
                    "timestamp_location: %d\n"
-                   "enable_audio: %d\n",
+                   "enable_audio: %d\n"
+                   "audio_gain: %d (%s)\n",
                     camera_config->flip_vertical,
                     camera_config->flip_horizontal,
                     camera_config->show_timestamp,
                     camera_config->timestamp_24h,
                     camera_config->timestamp_location,
-                    camera_config->enable_audio
+                    camera_config->enable_audio,
+                    camera_config->audio_gain,
+                    camera_config->audio_gain < 0 ? "auto/AGC" : "manual"
                     );
   log_info("%s", buffer);
 }

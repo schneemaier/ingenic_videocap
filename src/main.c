@@ -316,6 +316,7 @@ int load_general_settings(cJSON *json, CameraConfig *camera_config)
   cJSON *timestamp_24h = cJSON_GetObjectItemCaseSensitive(json_general_settings, "timestamp_24h");
   cJSON *timestamp_location = cJSON_GetObjectItemCaseSensitive(json_general_settings, "timestamp_location");
   cJSON *enable_audio = cJSON_GetObjectItemCaseSensitive(json_general_settings, "enable_audio");
+  cJSON *audio_gain = cJSON_GetObjectItemCaseSensitive(json_general_settings, "audio_gain");
 
   camera_config->flip_vertical = flip_vertical ? flip_vertical->valueint : 0;
   camera_config->flip_horizontal = flip_horizontal ? flip_horizontal->valueint : 0;
@@ -323,6 +324,11 @@ int load_general_settings(cJSON *json, CameraConfig *camera_config)
   camera_config->timestamp_24h = timestamp_24h ? timestamp_24h->valueint : 0;
   camera_config->timestamp_location = timestamp_location ? timestamp_location->valueint : 0;
   camera_config->enable_audio = enable_audio ? enable_audio->valueint : 0;
+  if (audio_gain && cJSON_IsNumber(audio_gain)) {
+    camera_config->audio_gain = audio_gain->valueint;
+  } else {
+    camera_config->audio_gain = -1; /* auto (AGC) */
+  }
 
   print_general_settings(camera_config);
 
@@ -603,7 +609,7 @@ int main(int argc, const char *argv[])
   }
 
   if (camera_config.enable_audio) {
-    if (initialize_audio() != 0) {
+    if (initialize_audio(camera_config.audio_gain) != 0) {
       log_warn("Audio initialization failed; continuing with video only.");
     }
   }

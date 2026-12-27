@@ -72,7 +72,7 @@ extern volatile sig_atomic_t log_rotate_requested;
 
 void check_log_rotate(void);
 int initialize_sensor(IMPSensorInfo *sensor_info);
-int initialize_audio(void);
+int initialize_audio(int audio_gain);
 int audio_cleanup(void);
 int configure_video_tuning_parameters(CameraConfig *camera_config);
 int create_encoding_group(int group_id);

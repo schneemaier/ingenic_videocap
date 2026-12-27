@@ -182,6 +182,7 @@ static int audio_ai_enabled = 0;
 static int audio_chn_enabled = 0;
 static int audio_hpf_enabled = 0;
 static int audio_ns_enabled = 0;
+static int audio_agc_enabled = 0;
 
 int audio_cleanup(void)
 {
@@ -192,6 +193,10 @@ int audio_cleanup(void)
     snd_pcm_drop(pcm_handle);
     snd_pcm_close(pcm_handle);
     pcm_handle = NULL;
+  }
+  if (audio_agc_enabled) {
+    IMP_AI_DisableAgc();
+    audio_agc_enabled = 0;
   }
   if (audio_ns_enabled) {
     IMP_AI_DisableNs();
@@ -212,11 +217,14 @@ int audio_cleanup(void)
   return 0;
 }
 
-int initialize_audio(void)
+int initialize_audio(int audio_gain)
 {
   int ret;
   int device_id = 1;
   int audio_channel_id = 0;
+  int hw_gain;
+  int sw_vol;
+  int use_agc = 0;
 
   IMPAudioIOAttr audio_settings;
   IMPAudioIChnParam audio_channel_params;
@@ -274,12 +282,36 @@ int initialize_audio(void)
   }
   audio_chn_enabled = 1;
 
-  /* Set hardware mic gain (0..31) and software volume (-30..120, 60 = 0dB) */
-  if (IMP_AI_SetGain(device_id, audio_channel_id, 25) != 0) {
-    log_warn("IMP_AI_SetGain failed; continuing with default gain");
+  /*
+   * Configure hardware mic gain (0..31), software volume (-30..120, 60=0dB,
+   * 120=+30dB), and optional WebRTC AGC:
+   *   audio_gain < 0  : Auto mode (hw_gain=28, sw_vol=80/+10dB + AGC)
+   *   audio_gain == 0 : Muted
+   *   audio_gain 1..100 : Manual scale (hw_gain 15..31, sw_vol 60..120)
+   */
+  if (audio_gain < 0) {
+    use_agc = 1;
+    hw_gain = 28;
+    sw_vol = 80;
+  } else {
+    if (audio_gain > 100) audio_gain = 100;
+    if (audio_gain == 0) {
+      hw_gain = 0;
+      sw_vol = -30;
+    } else {
+      hw_gain = 15 + (audio_gain * 16) / 100;
+      sw_vol = 60 + (audio_gain * 60) / 100;
+    }
   }
-  if (IMP_AI_SetVol(device_id, audio_channel_id, 70) != 0) {
-    log_warn("IMP_AI_SetVol failed; continuing with default volume");
+
+  log_info("Audio level: mode=%s, hw_gain=%d/31, sw_vol=%d/120",
+           use_agc ? "auto(AGC)" : "manual", hw_gain, sw_vol);
+
+  if (IMP_AI_SetGain(device_id, audio_channel_id, hw_gain) != 0) {
+    log_warn("IMP_AI_SetGain(%d) failed; continuing with default gain", hw_gain);
+  }
+  if (IMP_AI_SetVol(device_id, audio_channel_id, sw_vol) != 0) {
+    log_warn("IMP_AI_SetVol(%d) failed; continuing with default volume", sw_vol);
   }
 
   /* High-pass filter and WebRTC noise suppression (supported at 8kHz / 16kHz) */
@@ -293,6 +325,20 @@ int initialize_audio(void)
     audio_ns_enabled = 1;
   } else {
     log_warn("IMP_AI_EnableNs failed; continuing without NS");
+  }
+
+  if (use_agc) {
+    IMPAudioAgcConfig agc_cfg;
+    agc_cfg.TargetLevelDbfs = 3;
+    agc_cfg.CompressionGaindB = 20;
+    if (IMP_AI_EnableAgc(&audio_settings, agc_cfg) == 0) {
+      audio_agc_enabled = 1;
+      log_info("Audio AGC enabled (TargetLevelDbfs=%d, CompressionGaindB=%d)",
+               agc_cfg.TargetLevelDbfs, agc_cfg.CompressionGaindB);
+    } else {
+      log_warn("IMP_AI_EnableAgc failed; boosting manual volume fallback");
+      IMP_AI_SetVol(device_id, audio_channel_id, 100);
+    }
   }
 
   /* Open explicit ALSA loopback playback substream 0 (paired with capture hw:0,1,0) */
