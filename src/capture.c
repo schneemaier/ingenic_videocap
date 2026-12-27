@@ -1,3 +1,4 @@
+#include <math.h>
 #include "models.h"
 #include "capture.h"
 #include "bgramapinfo.h"
@@ -181,26 +182,18 @@ int configure_video_tuning_parameters(CameraConfig *camera_config)
 static int audio_ai_enabled = 0;
 static int audio_chn_enabled = 0;
 static int audio_hpf_enabled = 0;
-static int audio_ns_enabled = 0;
-static int audio_agc_enabled = 0;
+static int audio_sw_agc_enabled = 0;
 
 int audio_cleanup(void)
 {
   int device_id = 1;
   int audio_channel_id = 0;
 
+  audio_sw_agc_enabled = 0;
   if (pcm_handle != NULL) {
     snd_pcm_drop(pcm_handle);
     snd_pcm_close(pcm_handle);
     pcm_handle = NULL;
-  }
-  if (audio_agc_enabled) {
-    IMP_AI_DisableAgc();
-    audio_agc_enabled = 0;
-  }
-  if (audio_ns_enabled) {
-    IMP_AI_DisableNs();
-    audio_ns_enabled = 0;
   }
   if (audio_hpf_enabled) {
     IMP_AI_DisableHpf();
@@ -224,7 +217,8 @@ int initialize_audio(int audio_gain)
   int audio_channel_id = 0;
   int hw_gain;
   int sw_vol;
-  int use_agc = 0;
+  int actual_gain = -1;
+  int actual_vol = -1;
 
   IMPAudioIOAttr audio_settings;
   IMPAudioIChnParam audio_channel_params;
@@ -283,29 +277,32 @@ int initialize_audio(int audio_gain)
   audio_chn_enabled = 1;
 
   /*
-   * Configure hardware mic gain (0..31), software volume (-30..120, 60=0dB,
-   * 120=+30dB), and optional WebRTC AGC:
-   *   audio_gain < 0  : Auto mode (hw_gain=28, sw_vol=80/+10dB + AGC)
-   *   audio_gain == 0 : Muted
-   *   audio_gain 1..100 : Manual scale (hw_gain 15..31, sw_vol 60..120)
+   * Configure hardware mic PGA gain (0..31), software volume (-30..120,
+   * 60=0dB, 120=+30dB), and optional software RMS AGC in audio_thread:
+   *   audio_gain < 0    : Auto mode (hw_gain=31, sw_vol=90/+15dB + SW AGC)
+   *   audio_gain == 0   : Muted
+   *   audio_gain 1..100 : Manual scale (hw_gain 20..31, sw_vol 70..120)
+   *
+   * Note: Ingenic libimp's built-in WebRTC NS + AGC (kAgcModeAdaptiveDigital
+   * with hardcoded inMicLevel=127) runs before Audio_Set_Volume and crushes
+   * the low-sensitivity Wyze Cam v2 electret mic into near silence, so we
+   * keep only HPF in libimp and apply clean RMS AGC in userspace.
    */
   if (audio_gain < 0) {
-    use_agc = 1;
-    hw_gain = 28;
-    sw_vol = 80;
+    audio_sw_agc_enabled = 1;
+    hw_gain = 31;
+    sw_vol = 90;
   } else {
+    audio_sw_agc_enabled = 0;
     if (audio_gain > 100) audio_gain = 100;
     if (audio_gain == 0) {
       hw_gain = 0;
       sw_vol = -30;
     } else {
-      hw_gain = 15 + (audio_gain * 16) / 100;
-      sw_vol = 60 + (audio_gain * 60) / 100;
+      hw_gain = 20 + (audio_gain * 11) / 100;
+      sw_vol = 70 + (audio_gain * 50) / 100;
     }
   }
-
-  log_info("Audio level: mode=%s, hw_gain=%d/31, sw_vol=%d/120",
-           use_agc ? "auto(AGC)" : "manual", hw_gain, sw_vol);
 
   if (IMP_AI_SetGain(device_id, audio_channel_id, hw_gain) != 0) {
     log_warn("IMP_AI_SetGain(%d) failed; continuing with default gain", hw_gain);
@@ -313,32 +310,18 @@ int initialize_audio(int audio_gain)
   if (IMP_AI_SetVol(device_id, audio_channel_id, sw_vol) != 0) {
     log_warn("IMP_AI_SetVol(%d) failed; continuing with default volume", sw_vol);
   }
+  IMP_AI_GetGain(device_id, audio_channel_id, &actual_gain);
+  IMP_AI_GetVol(device_id, audio_channel_id, &actual_vol);
 
-  /* High-pass filter and WebRTC noise suppression (supported at 8kHz / 16kHz) */
+  log_info("Audio level: mode=%s, hw_gain=%d/31 (actual=%d), sw_vol=%d/120 (actual=%d)",
+           audio_sw_agc_enabled ? "auto(SW-AGC)" : "manual",
+           hw_gain, actual_gain, sw_vol, actual_vol);
+
+  /* High-pass filter removes low-frequency hum / DC rumble without attenuating speech */
   if (IMP_AI_EnableHpf(&audio_settings) == 0) {
     audio_hpf_enabled = 1;
   } else {
     log_warn("IMP_AI_EnableHpf failed; continuing without HPF");
-  }
-
-  if (IMP_AI_EnableNs(&audio_settings, NS_MODERATE) == 0) {
-    audio_ns_enabled = 1;
-  } else {
-    log_warn("IMP_AI_EnableNs failed; continuing without NS");
-  }
-
-  if (use_agc) {
-    IMPAudioAgcConfig agc_cfg;
-    agc_cfg.TargetLevelDbfs = 3;
-    agc_cfg.CompressionGaindB = 20;
-    if (IMP_AI_EnableAgc(&audio_settings, agc_cfg) == 0) {
-      audio_agc_enabled = 1;
-      log_info("Audio AGC enabled (TargetLevelDbfs=%d, CompressionGaindB=%d)",
-               agc_cfg.TargetLevelDbfs, agc_cfg.CompressionGaindB);
-    } else {
-      log_warn("IMP_AI_EnableAgc failed; boosting manual volume fallback");
-      IMP_AI_SetVol(device_id, audio_channel_id, 100);
-    }
   }
 
   /* Open explicit ALSA loopback playback substream 0 (paired with capture hw:0,1,0) */
@@ -784,6 +767,7 @@ void *audio_thread_entry_start(void *audio_thread_params)
   IMPAudioFrame audio_frame;
   int num_samples;
   short pcm_audio_data[1920 * 2];
+  float agc_gain = 2.0f;
 
   (void)audio_thread_params;
 
@@ -816,6 +800,58 @@ void *audio_thread_entry_start(void *audio_thread_params)
     ret = IMP_AI_ReleaseFrame(audio_device_id, audio_channel_id, &audio_frame);
     if (ret != 0) {
       log_error("Error releasing audio frame: %d", ret);
+    }
+
+    /* Clean software RMS AGC with fast peak-limiting and click-free gain ramp */
+    if (audio_sw_agc_enabled && num_samples > 0) {
+      const float target_rms = 6000.0f;
+      const float noise_floor = 120.0f;
+      const float min_gain = 0.25f;
+      const float max_gain = 8.0f;
+      const float peak_limit = 28000.0f;
+      double sum_sq = 0.0;
+      int peak = 0;
+      float prev_gain = agc_gain;
+      float desired_gain;
+      float alpha;
+
+      for (int i = 0; i < num_samples; i++) {
+        int s = pcm_audio_data[i];
+        int a = s < 0 ? -s : s;
+        if (a > peak) peak = a;
+        sum_sq += (double)s * (double)s;
+      }
+
+      float rms = sqrtf((float)(sum_sq / (double)num_samples));
+      if (rms > noise_floor) {
+        desired_gain = target_rms / rms;
+        if (desired_gain > max_gain) desired_gain = max_gain;
+        if (desired_gain < min_gain) desired_gain = min_gain;
+        if (peak > 0 && (float)peak * desired_gain > peak_limit) {
+          desired_gain = peak_limit / (float)peak;
+          if (desired_gain < min_gain) desired_gain = min_gain;
+        }
+        alpha = (desired_gain < agc_gain) ? 0.35f : 0.08f;
+        agc_gain += alpha * (desired_gain - agc_gain);
+      } else {
+        /* Gentle relaxation during silence so background hiss does not pump */
+        agc_gain += 0.02f * (2.0f - agc_gain);
+      }
+
+      /* Immediate peak protection if current gain would clip this frame */
+      if (peak > 0 && (float)peak * agc_gain > 32000.0f) {
+        agc_gain = 32000.0f / (float)peak;
+      }
+
+      float step = (agc_gain - prev_gain) / (float)num_samples;
+      float g = prev_gain;
+      for (int i = 0; i < num_samples; i++) {
+        float val = (float)pcm_audio_data[i] * g;
+        if (val > 32767.0f) val = 32767.0f;
+        else if (val < -32768.0f) val = -32768.0f;
+        pcm_audio_data[i] = (short)val;
+        g += step;
+      }
     }
 
     /* Write all samples to ALSA loopback, recovering cleanly from xruns/signals */
