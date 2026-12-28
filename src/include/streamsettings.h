@@ -117,6 +117,7 @@ typedef struct {
 	uint32_t timestamp_location;
 	uint32_t enable_audio;
 	int audio_gain;
+	int audio_agc_max;
 
 
 } CameraConfig;

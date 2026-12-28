@@ -1,4 +1,5 @@
 #include <math.h>
+#include <unistd.h>
 #include "models.h"
 #include "capture.h"
 #include "bgramapinfo.h"
@@ -183,6 +184,9 @@ static int audio_ai_enabled = 0;
 static int audio_chn_enabled = 0;
 static int audio_sw_agc_enabled = 0;
 static float audio_manual_gain = 1.0f;
+static float audio_agc_max_gain = 12.6f;
+
+#define AUDIOPLAY_ACTIVE_FLAG "/tmp/audioplay.active"
 
 int audio_cleanup(void)
 {
@@ -191,6 +195,7 @@ int audio_cleanup(void)
 
   audio_sw_agc_enabled = 0;
   audio_manual_gain = 1.0f;
+  audio_agc_max_gain = 12.6f;
   if (pcm_handle != NULL) {
     snd_pcm_drop(pcm_handle);
     snd_pcm_close(pcm_handle);
@@ -207,7 +212,7 @@ int audio_cleanup(void)
   return 0;
 }
 
-int initialize_audio(int audio_gain)
+int initialize_audio(int audio_gain, int audio_agc_max)
 {
   int ret;
   int device_id = 1;
@@ -287,6 +292,11 @@ int initialize_audio(int audio_gain)
    *   audio_gain == 0   : Muted
    *   audio_gain 1..100 : Manual (hw_gain 12..22, userspace digital 2x..40x / +6..+32dB)
    */
+  if (audio_agc_max < 1) audio_agc_max = 1;
+  if (audio_agc_max > 100) audio_agc_max = 100;
+  /* Exponential ceiling: 25%->7.1x (+17dB), 50%->12.6x (+22dB), 75%->22.5x (+27dB), 100%->40x (+32dB) */
+  audio_agc_max_gain = 4.0f * powf(10.0f, (float)audio_agc_max / 100.0f);
+
   if (audio_gain < 0) {
     audio_sw_agc_enabled = 1;
     audio_manual_gain = 1.0f;
@@ -315,9 +325,10 @@ int initialize_audio(int audio_gain)
   IMP_AI_GetGain(device_id, audio_channel_id, &actual_gain);
   IMP_AI_GetVol(device_id, audio_channel_id, &actual_vol);
 
-  log_info("Audio level: mode=%s, hw_gain=%d/31 (actual=%d), sw_vol=%d/120 (actual=%d), digital_gain=%.2fx",
+  log_info("Audio level: mode=%s, hw_gain=%d/31 (actual=%d), sw_vol=%d/120 (actual=%d), digital_gain=%.2fx, agc_max=%.2fx (%d%%)",
            audio_sw_agc_enabled ? "auto(SW-AGC)" : "manual",
-           hw_gain, actual_gain, sw_vol, actual_vol, audio_manual_gain);
+           hw_gain, actual_gain, sw_vol, actual_vol,
+           audio_manual_gain, audio_agc_max_gain, audio_agc_max);
 
   /* Open explicit ALSA loopback playback substream 0 (paired with capture hw:0,1,0) */
   ret = snd_pcm_open(&pcm_handle, "hw:0,0,0", SND_PCM_STREAM_PLAYBACK, 0);
@@ -782,10 +793,13 @@ void *audio_thread_entry_start(void *audio_thread_params)
   float dc_prev_x = 0.0f;
   float dc_prev_y = 0.0f;
   int dc_initialized = 0;
-  float agc_gain = 4.0f;
+  float agc_gain = 2.0f;
   float noise_est = 12.0f;
   int noise_initialized = 0;
   int hold_frames = 0;
+  int speech_frames = 0;
+  int playback_mute_hold = 0;
+  float mute_env = 1.0f; /* 1.0 = unmuted, 0.0 = muted during speaker playback */
 
   (void)audio_thread_params;
 
@@ -846,65 +860,113 @@ void *audio_thread_entry_start(void *audio_thread_params)
         sum_sq += (double)y * (double)y;
       }
 
-      /* Stage 2: Adaptive-gate RMS AGC (auto) or fixed manual gain + soft limiter */
-      if (audio_sw_agc_enabled) {
-        const float target_rms = 5500.0f;
-        const float min_gain = 0.5f;
-        const float max_gain = 45.0f;
-        const float idle_gain = 2.0f;
-        const float peak_limit = 26000.0f;
-        float prev_gain = agc_gain;
-        float rms = sqrtf((float)(sum_sq / (double)num_samples));
+      /*
+       * Half-duplex speaker playback mute (2-way radio mode):
+       * When /tmp/audioplay.active exists, smoothly mute mic output and hold
+       * for ~240 ms (6 frames) after playback stops so acoustic echo from the
+       * internal speaker cannot feed back into RTSP or corrupt AGC state.
+       */
+      if (access(AUDIOPLAY_ACTIVE_FLAG, F_OK) == 0) {
+        playback_mute_hold = 6;
+      } else if (playback_mute_hold > 0) {
+        playback_mute_hold--;
+      }
+      int speaker_muted = (playback_mute_hold > 0);
+      float target_mute_env = speaker_muted ? 0.0f : 1.0f;
+      float prev_mute_env = mute_env;
+      mute_env = target_mute_env;
 
-        if (!noise_initialized) {
-          noise_est = rms;
+      /* Stage 2: Impulse-safe adaptive-gate RMS AGC (auto) or fixed manual gain + soft limiter */
+      if (audio_sw_agc_enabled) {
+        const float target_rms = 4200.0f;
+        const float target_peak = 14000.0f;
+        const float min_gain = 0.5f;
+        const float max_gain = audio_agc_max_gain;
+        const float idle_gain = 2.0f;
+        float prev_gain = agc_gain;
+
+        if (!speaker_muted) {
+          float rms = sqrtf((float)(sum_sq / (double)num_samples));
+
+          if (!noise_initialized) {
+            noise_est = rms;
+            if (noise_est < 4.0f) noise_est = 4.0f;
+            if (noise_est > 150.0f) noise_est = 150.0f;
+            noise_initialized = 1;
+          } else if (rms < noise_est) {
+            noise_est += 0.10f * (rms - noise_est);
+          } else if (rms < noise_est * 1.8f) {
+            noise_est += 0.005f * (rms - noise_est);
+          }
           if (noise_est < 4.0f) noise_est = 4.0f;
           if (noise_est > 150.0f) noise_est = 150.0f;
-          noise_initialized = 1;
-        } else if (rms < noise_est) {
-          noise_est += 0.10f * (rms - noise_est);
-        } else if (rms < noise_est * 1.8f) {
-          noise_est += 0.005f * (rms - noise_est);
-        }
-        if (noise_est < 4.0f) noise_est = 4.0f;
-        if (noise_est > 150.0f) noise_est = 150.0f;
 
-        float gate_thresh = noise_est * 2.2f;
-        if (gate_thresh < 18.0f) gate_thresh = 18.0f;
+          float gate_thresh = noise_est * 2.4f;
+          if (gate_thresh < 22.0f) gate_thresh = 22.0f;
 
-        if (rms > gate_thresh) {
-          float desired_gain = target_rms / rms;
-          if (desired_gain > max_gain) desired_gain = max_gain;
-          if (desired_gain < min_gain) desired_gain = min_gain;
-          if (peak > 0.0f && peak * desired_gain > peak_limit) {
-            desired_gain = peak_limit / peak;
+          /* High crest factor (peak / rms > 4.5) indicates percussive clicks/typing, not speech */
+          int is_impulsive = (rms > 0.0f && (peak / rms) > 4.5f);
+
+          if (rms > gate_thresh) {
+            float desired_gain = target_rms / rms;
+            if (desired_gain > max_gain) desired_gain = max_gain;
             if (desired_gain < min_gain) desired_gain = min_gain;
+            if (peak > 0.0f && peak * desired_gain > target_peak) {
+              desired_gain = target_peak / peak;
+              if (desired_gain < min_gain) desired_gain = min_gain;
+            }
+
+            if (desired_gain < agc_gain) {
+              /* Fast downward gain reduction prevents loud sounds/clicks from overdriving */
+              agc_gain += 0.40f * (desired_gain - agc_gain);
+              hold_frames = 12;
+            } else if (!is_impulsive) {
+              /* Require >= 3 consecutive sustained frames (~120 ms) before ramping gain up */
+              if (speech_frames < 10) speech_frames++;
+              if (speech_frames >= 3) {
+                agc_gain += 0.06f * (desired_gain - agc_gain);
+                hold_frames = 15; /* ~0.60 s hold between words */
+              }
+            } else {
+              /* Short percussive noise (keyboard/clicks): do not ratchet gain upward */
+              speech_frames = 0;
+            }
+          } else if (hold_frames > 0) {
+            hold_frames--;
+            speech_frames = 0;
+          } else {
+            /* Gently duck gain during silence to keep background hiss quiet */
+            speech_frames = 0;
+            agc_gain += 0.05f * (idle_gain - agc_gain);
           }
-          float alpha = (desired_gain < agc_gain) ? 0.35f : 0.14f;
-          agc_gain += alpha * (desired_gain - agc_gain);
-          hold_frames = 18; /* ~0.72 s hold between words */
-        } else if (hold_frames > 0) {
-          hold_frames--;
+
+          if (agc_gain > max_gain) agc_gain = max_gain;
+          if (agc_gain < min_gain) agc_gain = min_gain;
+
+          /* Immediate peak protection if current gain would heavily overdrive */
+          if (peak > 0.0f && peak * agc_gain > 30000.0f) {
+            agc_gain = 30000.0f / peak;
+          }
         } else {
-          /* Gently duck gain during silence to keep background hiss quiet */
-          agc_gain += 0.05f * (idle_gain - agc_gain);
+          speech_frames = 0;
         }
 
-        /* Immediate peak protection if current gain would heavily overdrive */
-        if (peak > 0.0f && peak * agc_gain > 31500.0f) {
-          agc_gain = 31500.0f / peak;
-        }
-
-        float step = (agc_gain - prev_gain) / (float)num_samples;
+        float gain_step = (agc_gain - prev_gain) / (float)num_samples;
+        float env_step = (mute_env - prev_mute_env) / (float)num_samples;
         float g = prev_gain;
+        float env = prev_mute_env;
         for (int i = 0; i < num_samples; i++) {
-          pcm_audio_data[i] = audio_soft_limit(work_buf[i] * g);
-          g += step;
+          pcm_audio_data[i] = audio_soft_limit(work_buf[i] * g * env);
+          g += gain_step;
+          env += env_step;
         }
       } else {
         float g = audio_manual_gain;
+        float env_step = (mute_env - prev_mute_env) / (float)num_samples;
+        float env = prev_mute_env;
         for (int i = 0; i < num_samples; i++) {
-          pcm_audio_data[i] = audio_soft_limit(work_buf[i] * g);
+          pcm_audio_data[i] = audio_soft_limit(work_buf[i] * g * env);
+          env += env_step;
         }
       }
     }
