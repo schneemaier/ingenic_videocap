@@ -277,14 +277,15 @@ int initialize_audio(int audio_gain)
    * Configure hardware mic PGA gain (0..31, where 12=0dB on top of the T10/T20
    * codec's fixed +20dB analog BST) and keep libimp sw_vol at 60 (0dB unity):
    *   - libimp never applies HPF on audio input, so sw_vol > 60 or hw_gain > 22
-   *     amplifies the ADC's positive DC offset straight into +32767 clipping.
-   *   - Instead we keep hw_gain in the clean unrailed range (10..20), keep
-   *     libimp sw_vol=60, strip DC offset first in audio_thread_entry_start(),
-   *     and then apply clean digital gain or RMS AGC on the centered waveform.
+   *     amplifies ADC DC bias / analog self-noise.
+   *   - Keep hw_gain in the clean low-noise range (16 for auto, 12..22 manual),
+   *     keep libimp sw_vol=60, strip DC offset first in userspace, then apply
+   *     clean post-DC digital gain (up to 40x/+32dB) or adaptive-gate RMS AGC
+   *     (up to 45x/+33dB) with soft-knee limiting.
    *
-   *   audio_gain < 0    : Auto mode (hw_gain=16/+6dB PGA, libimp 0dB, SW RMS AGC)
+   *   audio_gain < 0    : Auto mode (hw_gain=16, libimp 0dB, adaptive-gate SW AGC)
    *   audio_gain == 0   : Muted
-   *   audio_gain 1..100 : Manual (hw_gain 10..20, userspace digital 0..+20dB)
+   *   audio_gain 1..100 : Manual (hw_gain 12..22, userspace digital 2x..40x / +6..+32dB)
    */
   if (audio_gain < 0) {
     audio_sw_agc_enabled = 1;
@@ -299,9 +300,9 @@ int initialize_audio(int audio_gain)
       hw_gain = 0;
       sw_vol = -30;
     } else {
-      hw_gain = 10 + (audio_gain * 10) / 100;
+      hw_gain = 12 + (audio_gain * 10) / 100;
       sw_vol = 60;
-      audio_manual_gain = powf(10.0f, (float)audio_gain / 100.0f);
+      audio_manual_gain = 2.0f * powf(20.0f, (float)audio_gain / 100.0f);
     }
   }
 
@@ -752,6 +753,22 @@ void *timestamp_osd_entry_start(void *timestamp_osd_thread_params)
 }
 
 
+static inline short audio_soft_limit(float val)
+{
+  const float knee = 24000.0f;
+  const float headroom = 8767.0f; /* 32767 - 24000 */
+  if (val > knee) {
+    float ex = val - knee;
+    val = knee + headroom * (ex / (ex + headroom));
+  } else if (val < -knee) {
+    float ex = -val - knee;
+    val = -(knee + headroom * (ex / (ex + headroom)));
+  }
+  if (val > 32767.0f) val = 32767.0f;
+  else if (val < -32767.0f) val = -32767.0f;
+  return (short)val;
+}
+
 // This is the entrypoint for the audio thread
 void *audio_thread_entry_start(void *audio_thread_params)
 {
@@ -766,6 +783,9 @@ void *audio_thread_entry_start(void *audio_thread_params)
   float dc_prev_y = 0.0f;
   int dc_initialized = 0;
   float agc_gain = 4.0f;
+  float noise_est = 12.0f;
+  int noise_initialized = 0;
+  int hold_frames = 0;
 
   (void)audio_thread_params;
 
@@ -826,34 +846,51 @@ void *audio_thread_entry_start(void *audio_thread_params)
         sum_sq += (double)y * (double)y;
       }
 
-      /* Stage 2: Apply either clean RMS AGC (auto) or fixed manual digital gain */
+      /* Stage 2: Adaptive-gate RMS AGC (auto) or fixed manual gain + soft limiter */
       if (audio_sw_agc_enabled) {
         const float target_rms = 5500.0f;
-        const float noise_floor = 80.0f;
         const float min_gain = 0.5f;
-        const float max_gain = 16.0f;
+        const float max_gain = 45.0f;
+        const float idle_gain = 2.0f;
         const float peak_limit = 26000.0f;
         float prev_gain = agc_gain;
-        float desired_gain;
-        float alpha;
-
         float rms = sqrtf((float)(sum_sq / (double)num_samples));
-        if (rms > noise_floor) {
-          desired_gain = target_rms / rms;
+
+        if (!noise_initialized) {
+          noise_est = rms;
+          if (noise_est < 4.0f) noise_est = 4.0f;
+          if (noise_est > 150.0f) noise_est = 150.0f;
+          noise_initialized = 1;
+        } else if (rms < noise_est) {
+          noise_est += 0.10f * (rms - noise_est);
+        } else if (rms < noise_est * 1.8f) {
+          noise_est += 0.005f * (rms - noise_est);
+        }
+        if (noise_est < 4.0f) noise_est = 4.0f;
+        if (noise_est > 150.0f) noise_est = 150.0f;
+
+        float gate_thresh = noise_est * 2.2f;
+        if (gate_thresh < 18.0f) gate_thresh = 18.0f;
+
+        if (rms > gate_thresh) {
+          float desired_gain = target_rms / rms;
           if (desired_gain > max_gain) desired_gain = max_gain;
           if (desired_gain < min_gain) desired_gain = min_gain;
           if (peak > 0.0f && peak * desired_gain > peak_limit) {
             desired_gain = peak_limit / peak;
             if (desired_gain < min_gain) desired_gain = min_gain;
           }
-          alpha = (desired_gain < agc_gain) ? 0.35f : 0.08f;
+          float alpha = (desired_gain < agc_gain) ? 0.35f : 0.14f;
           agc_gain += alpha * (desired_gain - agc_gain);
+          hold_frames = 18; /* ~0.72 s hold between words */
+        } else if (hold_frames > 0) {
+          hold_frames--;
         } else {
-          /* Gentle relaxation during silence so background hiss does not pump */
-          agc_gain += 0.02f * (4.0f - agc_gain);
+          /* Gently duck gain during silence to keep background hiss quiet */
+          agc_gain += 0.05f * (idle_gain - agc_gain);
         }
 
-        /* Immediate peak protection if current gain would clip this frame */
+        /* Immediate peak protection if current gain would heavily overdrive */
         if (peak > 0.0f && peak * agc_gain > 31500.0f) {
           agc_gain = 31500.0f / peak;
         }
@@ -861,19 +898,13 @@ void *audio_thread_entry_start(void *audio_thread_params)
         float step = (agc_gain - prev_gain) / (float)num_samples;
         float g = prev_gain;
         for (int i = 0; i < num_samples; i++) {
-          float val = work_buf[i] * g;
-          if (val > 32767.0f) val = 32767.0f;
-          else if (val < -32767.0f) val = -32767.0f;
-          pcm_audio_data[i] = (short)val;
+          pcm_audio_data[i] = audio_soft_limit(work_buf[i] * g);
           g += step;
         }
       } else {
         float g = audio_manual_gain;
         for (int i = 0; i < num_samples; i++) {
-          float val = work_buf[i] * g;
-          if (val > 32767.0f) val = 32767.0f;
-          else if (val < -32767.0f) val = -32767.0f;
-          pcm_audio_data[i] = (short)val;
+          pcm_audio_data[i] = audio_soft_limit(work_buf[i] * g);
         }
       }
     }
