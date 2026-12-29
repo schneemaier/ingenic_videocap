@@ -863,11 +863,11 @@ void *audio_thread_entry_start(void *audio_thread_params)
       /*
        * Half-duplex speaker playback mute (2-way radio mode):
        * When /tmp/audioplay.active exists, smoothly mute mic output and hold
-       * for ~240 ms (6 frames) after playback stops so acoustic echo from the
-       * internal speaker cannot feed back into RTSP or corrupt AGC state.
+       * for ~800 ms (20 frames) after playback stops so buffered IMP AI frames
+       * and room reverb from the internal speaker cannot leak into RTSP.
        */
       if (access(AUDIOPLAY_ACTIVE_FLAG, F_OK) == 0) {
-        playback_mute_hold = 6;
+        playback_mute_hold = 20;
       } else if (playback_mute_hold > 0) {
         playback_mute_hold--;
       }
